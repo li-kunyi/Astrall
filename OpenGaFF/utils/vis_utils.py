@@ -110,13 +110,13 @@ def save_ply(filename, points, colors):
             f.write(f"{p[0]} {p[1]} {p[2]} {c[0]} {c[1]} {c[2]}\n")
 
 
-def visualizer_rgb(render_pkg, iteration, out_path):
+def visualizer_rgb(render_pkg, iteration, out_path, subfolder=None):
     gt_image = render_pkg["gt_image"].cpu()
     image = render_pkg["render"].cpu()
     depth = render_pkg["depth"].squeeze().cpu()
     depth_normal = render_pkg["depth_normals"].permute(2, 0, 1).cpu()
 
-    depth_map = apply_depth_colormap(depth[..., None], None, near_plane=0.1, far_plane=20)
+    depth_map = apply_depth_colormap(depth[..., None], None, near_plane=0.1, far_plane=50)
     depth_map = depth_map.permute(2, 0, 1).cpu()
 
     if render_pkg["render_ins_feature"] is not None:
@@ -137,12 +137,22 @@ def visualizer_rgb(render_pkg, iteration, out_path):
     row0 = torch.cat([gt_image, image,], dim=2).cpu()
     row1 = torch.cat([depth_map, vis], dim=2).cpu()
 
-    # image_to_show = torch.cat([row0, row1, row2], dim=1)
-    image_to_show = torch.cat([row0, row1], dim=1)
+    rows = [row0, row1]
+    if "gt_depth" in render_pkg:
+        gt_depth = render_pkg["gt_depth"].squeeze().cpu()
+        gt_depth_map = apply_depth_colormap(
+            gt_depth[..., None], None, near_plane=0.1, far_plane=50
+        ).permute(2, 0, 1)
+        gt_depth_normal = render_pkg["gt_depth_normals"].permute(2, 0, 1).cpu()
+        gt_depth_normal = (gt_depth_normal + 1.) / 2.
+        rows.append(torch.cat([gt_depth_map, gt_depth_normal], dim=2).cpu())
+
+    image_to_show = torch.cat(rows, dim=1)
     image_to_show = torch.clamp(image_to_show, 0, 1)
     
-    os.makedirs(f"{out_path}/log_images/rgb", exist_ok = True)
-    torchvision.utils.save_image(image_to_show, f"{out_path}/log_images/rgb/{iteration}.jpg")
+    image_dir = os.path.join(out_path, "log_images", subfolder if subfolder is not None else "rgb")
+    os.makedirs(image_dir, exist_ok=True)
+    torchvision.utils.save_image(image_to_show, os.path.join(image_dir, f"{iteration}.jpg"))
 
 
 def visualizer_semantic(render_pkg, iteration, out_path, attn_module, use_rgb=True, use_geo=False, use_ins=True):

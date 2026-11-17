@@ -110,6 +110,129 @@ output/
 
 
 ## Usage
+### Three-stage viewpoint-block training
+
+`train_block.py` uses the independent defaults in `arguments/args_block.py`:
+
+```bash
+python train_block.py -s <dataset> -m <output> --downsample_factor 1 \
+  --num_blocks 16 --block_iterations 30000
+```
+
+Training images must be named `<viewpoint>_cam0`, `<viewpoint>_cam1`, or
+`<viewpoint>_cam2` (plus an image extension). Available training cameras with
+the same prefix stay together. The sorted viewpoint groups are divided into
+`--num_blocks` non-empty, approximately equal groups; there must be at least
+that many training viewpoints. Test cameras are not used in block training.
+`--block_overlap m` (default 0) adds the last `m` viewpoint groups of each
+block to the next block. A viewpoint group includes all cameras with the same
+prefix; `m` must not exceed the size of any preceding block.
+
+1. Stage 1 trains all training views for `--iterations` steps (default 30000)
+   using image L1 and SSIM losses only, without densification, pruning, or
+   opacity reset.
+2. During stage 2, the global Gaussian model is kept in CPU memory. Before
+   each block, its views are rendered against GPU batches of the stage 1
+   model to select the union of their visible Gaussians. The batch size is
+   limited by `--visibility_batch_size` (default 100000). Only the selected
+   subset is transferred to the GPU for training, including densification
+   and pruning, using image and enabled depth/normal/scaling losses. The
+   result is saved to disk and released without modifying the stage 1 model.
+   Each block gets a fresh Gaussian optimizer and learning-rate schedule
+   with the same hyperparameters. When light refinement is enabled, its
+   network and optimizer are shared across blocks. `--block_iterations 0` uses
+   the stage 1 iteration count; the default is 30000 steps per block.
+3. Stage 3 reads all saved blocks and concatenates their Gaussians on the CPU,
+   then moves the merged model to the GPU and initializes
+   fresh optimizers. It trains all views for `--finetune_iterations` steps
+   (default 10000) with densification disabled and instance-feature training
+   enabled from the first step. Depth/normal/scaling losses remain enabled as
+   configured. Gaussians visible in multiple blocks appear once per block;
+   Gaussians invisible to every block are not included.
+
+Pass `--gt_depth` to enable the existing GT-depth supervision (and provide the
+corresponding `depths/` PNGs); it is disabled by default. Stage 3 requires the
+existing instance masks and, when `--use_preprocessed_feature True`, extracted
+features. Normal losses require a gsplat build supporting normal rendering.
+Use `--densify False` to disable densification and opacity reset in stage 2.
+
+`train_abs.py` enables per-camera 64D light embeddings and a shared residual
+CNN by default; pass `--use_light_refinement False` to disable them. The
+CNN-refined image is used for the L1 loss, while SSIM remains computed from the
+raw rendered image. The light-refinement rates are configurable in
+`arguments/args_block.py` and decay over each stage's training iterations:
+Stage 1 uses `0.005` → `0.0005`, each Stage 2 block restarts at `0.0005` →
+`0.00005`, and Stage 3 uses `0.00005` → `0.0000005`. The shared network and
+optimizer state are saved with stage 1 and completed stage 2 checkpoints; the
+final network and camera embeddings are saved as `light_refinement.pth`.
+`train_block.py` does not support light refinement; pass
+`--use_light_refinement False` when using that script.
+
+Stage 1 checkpoints are written to `<output>/ckpt<iteration>/` and can be
+resumed with `--ckpt_path <output>/ckpt<iteration>`; only stage 1 checkpoints
+without instance features are accepted. Completed stage 2 blocks are saved
+atomically under `<output>/stage2_blocks/block_0001.pth`, etc. Restart the
+same command with the same output directory and settings to load the final
+stage 1 checkpoint automatically and skip completed blocks. Changing the
+stage 1 checkpoint, cameras, or run settings requires a new output directory
+or removal of the old `stage2_blocks/` directory. With GT depth and overlapping views,
+completed blocks must form a prefix, since later blocks depend on earlier
+depth calibration. An interrupted block is trained again from its beginning;
+stage 3 itself is not resumed. The final model and instance features are saved under
+`<output>/<level>/ckpt<finetune_iterations>/`, while the final PLY is under
+`point_cloud/iteration_<total_steps>/`, where total steps include every block.
+TensorBoard steps are cumulative across stages, including skipped blocks.
+When `--verbose True`, stage 2 visualizations are saved separately under
+`<output>/log_images/block_1/`, `<output>/log_images/block_2/`, and so on.
+Stage 1 and stage 3 visualizations remain in `<output>/log_images/rgb/`.
+
+`train_abs.py` uses gsplat's `DefaultStrategy` for stage 2 densification,
+pruning and opacity resets. Pass `--abs_grad True` to enable absolute
+screen-space gradients in both the strategy and the color rasterizer; it
+defaults to `False`. For absolute gradients, gsplat recommends a higher
+`--densify_grad_threshold`, for example `0.0008` instead of `0.0002`.
+The existing densification start, stop, interval, opacity reset interval,
+and `--percent_dense` options configure the strategy. Its pruning and
+opacity-reset behavior follows gsplat, not the legacy `train_block.py` code:
+the opacity pruning threshold remains 0.05, and resets cap opacity at 0.1.
+The two scripts' stage 2 block checkpoints cannot be mixed; use separate
+output directories. `--densify False` disables the strategy.
+
+### Training metrics
+
+Training logs losses to TensorBoard every 100 iterations and evaluates
+train/test PSNR every `--test_every` iterations (default: 1000). Logs are stored
+in separate `<model_path>/tensorboard/YYYY-MM-DD-HHMM-<unique>` run directories
+(local time) and can be viewed with:
+
+```bash
+tensorboard --logdir <model_path>/tensorboard
+```
+
+The TensorBoard Text tab contains the run start time, parsed command-line
+arguments, and effective model, optimization, and pipeline parameters, including
+training-time overrides. The unique suffix distinguishes runs started in the
+same minute.
+
+Appearance training computes image and normal losses on a random half-height,
+half-width crop of the current view by default. Pass `--appearance_full_image`
+to compute them on the full image instead. The image margin still excludes the
+outer border for L1, SSIM, and normal losses; FFT uses the whole selected
+region. Gaussian scaling regularization uses all visible Gaussians.
+Instance-feature training and PSNR evaluation use the full view.
+Appearance training logs losses from the current training view as
+`appearance/train/*` and separately logs mean PSNR over available training and
+test views as `appearance/train/psnr` and `appearance/test/psnr`. Missing image
+files are skipped, while other loading errors are reported. Test PSNR requires
+test cameras (`--eval True`). The `appearance/gaussian_count` scalar records
+the number of Gaussians after each densification and pruning step. Inactive
+loss components are omitted. `ins_loss` is the
+unweighted feature-matching loss when preprocessed features are enabled, or the
+unweighted contrastive clustering loss otherwise; `cons_loss` is logged
+separately when applicable. `loss` includes the weighted active components.
+Semantic training logs the current sampled batch as `semantic/*`. Each scalar
+uses the corresponding stage's iteration as its step.
+
 ### Prerequisites
 #### Preprocessing with SAM and feature extractor
 ```bash
@@ -151,3 +274,28 @@ Image masks are disabled by default. Pass `--image_mask` to load masks from
 `masks` using the image's relative path with a `.png` extension, and apply them
 to appearance and semantic training. When enabled, missing or empty masks
 cause an error.
+
+Monocular depth supervision is optional. Pass `--gt_depth` to load 16-bit PNG
+depth maps from `depths/`, using the image's relative path and `.png` extension.
+Values are interpreted as millimeters and converted to meters; zero pixels are
+invalid, and maps are resized to the training image using nearest-neighbor
+sampling. This is separate from the existing `--depths` inverse-depth input.
+Each training camera learns its own positive depth scale and depth shift
+(initially 1 and 0). The corrected depth is compared with rendered depth, and
+its world-space normals are compared with rendered normals. Invalid pixels and
+optional image masks are excluded; normal supervision also requires valid
+neighboring depths. Both losses use the image margin.
+
+Use `--lambda_gt_depth` and `--lambda_gt_depth_normal` to set their weights
+(both default to 0.05), and `--gt_depth_lr` to set the calibration learning
+rate (default 0.001). Set the normal weight to 0 if the installed gsplat cannot
+render normals. Missing or invalid depth files and empty supervision masks are
+errors. Calibration parameters and optimizer state are saved alongside the
+Gaussian checkpoint in `gt_depth_calibration.pth`. When resuming an older
+checkpoint without that file, calibration starts from its initial values with
+a warning.
+
+In `train_abs.py`, GT-depth losses are also used in stage 1 after iteration
+2000; both configured loss weights are scaled to one tenth during that stage.
+The stage 1 calibration learning rate remains `gt_depth_lr`, while stages 2
+and 3 use one tenth of it.

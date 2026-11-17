@@ -12,7 +12,7 @@
 import torch
 import torch.nn.functional as F
 from torch.autograd import Variable
-from math import exp
+from math import exp, isfinite, sqrt
 try:
     from diff_gaussian_rasterization._C import fusedssim, fusedssim_backward
 except:
@@ -42,6 +42,68 @@ def l1_loss(network_output, gt):
 
 def l2_loss(network_output, gt):
     return ((network_output - gt) ** 2).mean()
+
+def _haar_decompose(image):
+    height, width = image.shape[-2:]
+    if height % 2 or width % 2:
+        image = F.pad(image, (0, width % 2, 0, height % 2), mode="replicate")
+    a = image[..., 0::2, 0::2]
+    b = image[..., 0::2, 1::2]
+    c = image[..., 1::2, 0::2]
+    d = image[..., 1::2, 1::2]
+    return (
+        (a + b + c + d) * 0.5,
+        (a - b + c - d) * 0.5,
+        (a + b - c - d) * 0.5,
+        (a - b - c + d) * 0.5,
+    )
+
+
+def _validate_frequency_weights(weights):
+    if len(weights) != 3 or any(not isfinite(weight) or weight < 0 for weight in weights):
+        raise ValueError("Frequency weights must contain three finite, non-negative values")
+
+
+def wavelet_high_frequency_loss(network_output, gt, weights=(0.1, 0.6, 0.3)):
+    """Two-level Haar loss weighted by low, medium, and high frequency."""
+    if network_output.shape != gt.shape or network_output.ndim not in (3, 4):
+        raise ValueError("Wavelet loss expects matching CHW or NCHW images")
+    if min(network_output.shape[-2:]) < 4:
+        raise ValueError("Two-level wavelet loss requires images at least 4x4")
+    _validate_frequency_weights(weights)
+
+    rendered_low1, *rendered_high1 = _haar_decompose(network_output)
+    target_low1, *target_high1 = _haar_decompose(gt)
+    rendered_low2, *rendered_high2 = _haar_decompose(rendered_low1)
+    target_low2, *target_high2 = _haar_decompose(target_low1)
+    low_loss = l1_loss(rendered_low2, target_low2)
+    medium_loss = sum(l1_loss(a, b) for a, b in zip(rendered_high2, target_high2)) / 3.0
+    high_loss = sum(l1_loss(a, b) for a, b in zip(rendered_high1, target_high1)) / 3.0
+    return weights[0] * low_loss + weights[1] * medium_loss + weights[2] * high_loss
+
+
+def fft_high_frequency_loss(network_output, gt, weights=(0.1, 0.6, 0.3)):
+    """Complex FFT loss over equally spaced low, medium, and high radial bands."""
+    if network_output.shape != gt.shape or network_output.ndim not in (3, 4):
+        raise ValueError("FFT loss expects matching CHW or NCHW images")
+    height, width = network_output.shape[-2:]
+    if min(height, width) < 4:
+        raise ValueError("Three-band FFT loss requires images at least 4x4")
+    _validate_frequency_weights(weights)
+
+    if network_output.dtype in (torch.float16, torch.bfloat16):
+        network_output = network_output.float()
+    if gt.dtype in (torch.float16, torch.bfloat16):
+        gt = gt.float()
+    rendered_spectrum = torch.fft.fft2(network_output, dim=(-2, -1), norm="ortho")
+    target_spectrum = torch.fft.fft2(gt, dim=(-2, -1), norm="ortho")
+    difference = (rendered_spectrum - target_spectrum).abs()
+    freq_y = torch.fft.fftfreq(height, device=difference.device, dtype=difference.dtype)
+    freq_x = torch.fft.fftfreq(width, device=difference.device, dtype=difference.dtype)
+    radius = torch.sqrt(freq_y[:, None].square() + freq_x[None, :].square()) / sqrt(0.5)
+    bands = (radius < 1 / 3, (radius >= 1 / 3) & (radius < 2 / 3), radius >= 2 / 3)
+    return sum(weight * difference[..., band].mean() for weight, band in zip(weights, bands))
+
 
 def gaussian(window_size, sigma):
     gauss = torch.Tensor([exp(-(x - window_size // 2) ** 2 / float(2 * sigma ** 2)) for x in range(window_size)])

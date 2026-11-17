@@ -29,7 +29,8 @@ def _supports_normal_rendering(rasterization_fn=None):
 
 
 def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, 
-           override_color = None, render_rgb = True, render_instance = False, render_mode="RGB+ED", mask=None):
+           override_color = None, render_rgb = True, render_instance = False, render_mode="RGB+ED", mask=None,
+           render_normals=True, absgrad=False):
     """
     Render the scene. 
     
@@ -91,14 +92,16 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
                 width=int(viewpoint_camera.image_width),
                 height=int(viewpoint_camera.image_height),
                 packed=False,
+                absgrad=absgrad,
                 sh_degree=sh_degree,
                 render_mode = render_mode,
+                rasterize_mode="antialiased",
             )
 
         rendered_image = render_colors[0, :, :, 0:3].permute(2, 0, 1)
         depth = render_colors[:, :, :, 3]
 
-        if _supports_normal_rendering():
+        if render_normals and _supports_normal_rendering():
             _, _, normal_info = rasterization(
                         means=means3D,
                         quats=rotations,
@@ -114,7 +117,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
                         sh_degree=sh_degree,
                         render_mode=render_mode,
                         with_eval3d=True,
-                        return_normals=True,
+                        return_normals=True
                         )
             normals = normal_info["normals"]
         else:

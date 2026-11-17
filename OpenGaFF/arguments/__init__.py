@@ -62,7 +62,6 @@ class ModelParams(ParamGroup):
         self.train_test_exp = False
         self.data_device = "cuda"
         self.eval = False
-        self.image_mask = False
         
         self._language_features_name = "language_features"
         self._feature_level = 2
@@ -85,11 +84,11 @@ class PipelineParams(ParamGroup):
 
 class OptimizationParams(ParamGroup):
     def __init__(self, parser):
-        self.iterations = 30_000
+        self.iterations = 60_000
         self.position_lr_init = 0.000016
         self.position_lr_final = 0.00000016
         self.position_lr_delay_mult = 0.01
-        self.position_lr_max_steps = 30_000
+        self.position_lr_max_steps = 60_000
         self.feature_lr = 0.0025
         self.opacity_lr = 0.05
         self.scaling_lr = 0.005
@@ -101,11 +100,12 @@ class OptimizationParams(ParamGroup):
         self.percent_dense = 0.01
         self.lambda_dssim = 0.2
         self.lambda_normal = 0.05
-        self.depth_normal_from_iter = 7_000
+        
+        self.depth_normal_from_iter = 15_000
         self.densification_interval = 100  # 100
-        self.opacity_reset_interval = 3000
-        self.densify_from_iter = 2000
-        self.densify_until_iter = 15_000
+        self.opacity_reset_interval = 40_000
+        self.densify_from_iter = 5000
+        self.densify_until_iter = 40_000
         self.densify_grad_threshold = 0.0002  # 0.0002
         self.random_background = False
         self.optimizer_type = "default"
@@ -117,7 +117,11 @@ class OptimizationParams(ParamGroup):
 
         self.lambda_ins = 0.01
         self.lambda_cons = 0.1
-        self.lambda_scaling = 1
+        self.lambda_scaling = 0.1
+
+        self.lambda_gt_depth = 0.0
+        self.lambda_gt_depth_normal = 0.02
+        self.gt_depth_lr = 0.05
 
         # Stage 2: Semantic Training
         self.use_rgb = False
@@ -137,6 +141,7 @@ class OptimizationParams(ParamGroup):
         self.vl_slot_dim = 512
 
         self.verbose = True
+        self.image_mask = False
 
         super().__init__(parser, "Optimization Parameters")
 
