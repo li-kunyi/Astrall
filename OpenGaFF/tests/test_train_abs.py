@@ -14,6 +14,391 @@ from model.light_refinement import LightRefinement
 
 
 class AbsDensificationTests(unittest.TestCase):
+    def test_texture_scores_suppress_noise_and_retain_structured_detail(self):
+        x = torch.arange(128, dtype=torch.float32)
+        texture = (0.5 + 0.16 * torch.sin(2 * torch.pi * x / 16)).repeat(128, 1)
+        noise = torch.randn(128, 128, generator=torch.Generator().manual_seed(17)) * 0.16
+        flat_noise = (0.5 + noise).clamp(0, 1)
+        noisy_texture = (texture + noise).clamp(0, 1)
+
+        score = train_abs.texture_score
+        clean_score = score(texture, None, "clean")
+        noise_score = score(flat_noise, None, "noise")
+        noisy_score = score(noisy_texture, None, "noisy texture")
+        self.assertLess(noise_score, clean_score * 0.35)
+        self.assertGreater(noisy_score, noise_score * 2)
+        self.assertGreater(noisy_score, clean_score * 0.3)
+
+        cameras = [
+            SimpleNamespace(image_name=name, original_image=image.repeat(3, 1, 1),
+                            load_image=Mock())
+            for name, image in (("noise", flat_noise), ("texture", texture))
+        ]
+        weights = train_abs.texture_weights_for_cameras(
+            cameras, SimpleNamespace(load_all_images=True),
+            SimpleNamespace(image_mask=False, margin=0),
+        )
+        self.assertLess(weights[id(cameras[0])], weights[id(cameras[1])])
+
+    def test_texture_score_excludes_masked_pixels_from_smoothing(self):
+        x = torch.arange(32, dtype=torch.float32)
+        image = (0.5 + 0.2 * torch.sin(2 * torch.pi * x / 12)).repeat(32, 1)
+        mask = torch.zeros_like(image, dtype=torch.bool)
+        mask[4:28, 4:28] = True
+        changed = image.clone()
+        changed[~mask] = 100
+        self.assertAlmostEqual(
+            train_abs.texture_score(image, mask, "original"),
+            train_abs.texture_score(changed, mask, "changed"),
+            places=7,
+        )
+
+    def test_texture_weights_use_masked_gradients_and_percentile_ties(self):
+        def camera(name, amplitude):
+            image = torch.tensor([[0.0, amplitude], [0.0, amplitude]]).repeat(3, 1, 1)
+            return SimpleNamespace(image_name=name, original_image=image, load_image=Mock(),
+                                   unload_image=Mock())
+
+        cameras = [camera("flat", 0), camera("medium_a", 0.4),
+                   camera("medium_b", 0.4), camera("rich", 1.0)]
+        dataset = SimpleNamespace(load_all_images=False)
+        opt = SimpleNamespace(image_mask=False, margin=0)
+        weights = train_abs.texture_weights_for_cameras(cameras, dataset, opt)
+        self.assertAlmostEqual(weights[id(cameras[0])], 0.1)
+        self.assertAlmostEqual(weights[id(cameras[1])], 0.55)
+        self.assertAlmostEqual(weights[id(cameras[2])], 0.55)
+        self.assertAlmostEqual(weights[id(cameras[3])], 1.0)
+        for item in cameras:
+            item.unload_image.assert_called_once_with()
+
+        with patch.object(train_abs, "load_image_mask", return_value=torch.tensor(
+                [[True, False], [True, False]])):
+            opt.image_mask = True
+            masked = train_abs.texture_weights_for_cameras(cameras, dataset, opt)
+        self.assertEqual(list(masked.values()), [1.0] * 4)
+        with patch.object(train_abs, "load_image_mask", return_value=torch.tensor(
+                [[True, False], [False, False]])):
+            with self.assertRaisesRegex(ValueError, "No valid adjacent pixels"):
+                train_abs.texture_weights_for_cameras(cameras, dataset, opt)
+
+    def test_texture_weights_are_included_in_block_signature(self):
+        camera = SimpleNamespace(image_name="camera")
+        args = SimpleNamespace(value=1)
+        with tempfile.TemporaryDirectory() as output:
+            path = os.path.join(output, "stage1.pth")
+            with open(path, "wb") as file:
+                file.write(b"stage1")
+            previous = train_abs.block_run_signature(path, [[camera]], args, args, args)
+            first = train_abs.block_run_signature(
+                path, [[camera]], args, args, args, {id(camera): 0.1},
+            )
+            second = train_abs.block_run_signature(
+                path, [[camera]], args, args, args, {id(camera): 1.0},
+            )
+        self.assertNotEqual(previous, first)
+        self.assertNotEqual(first, second)
+
+    def test_texture_weight_scales_only_appearance_loss(self):
+        image = torch.zeros(3, 4, 4)
+        target = torch.ones(3, 4, 4)
+        camera = SimpleNamespace(image_name="camera")
+        opt = SimpleNamespace(margin=0, lambda_dssim=0.25, lambda_normal=2.0, lambda_scaling=3.0)
+        package = {
+            "depth": torch.ones(1, 4, 4), "normals": torch.ones(1, 4, 4, 3),
+            "visibility_filter": torch.tensor([True, False]),
+        }
+        gaussians = SimpleNamespace(get_scaling=torch.tensor([[0.3, 0.2, 0.1], [1.0, 1.0, 1.0]]))
+        with patch.object(train_abs, "l1_loss", return_value=torch.tensor(0.8)), \
+                patch.object(train_abs, "ssim", return_value=torch.tensor(0.6)), \
+                patch.object(train_abs, "depth_to_normal", return_value=(torch.ones(4, 4, 3), None)), \
+                patch.object(train_abs, "normal_consistency_loss", return_value=torch.tensor(0.4)):
+            appearance, metrics = train_abs.appearance_losses(
+                image, target, None, camera, opt, texture_weight=0.1,
+            )
+            normal, _ = train_abs.depth_normal_losses(package, camera, opt)
+            scaling, _ = train_abs.scaling_losses(package, gaussians, opt)
+        self.assertAlmostEqual(appearance.item(), 0.07, places=6)
+        self.assertEqual(metrics["texture_weight"], 0.1)
+        self.assertAlmostEqual(normal.item(), 0.8, places=6)
+        self.assertAlmostEqual(scaling.item(), 0.12, places=6)
+
+    def test_stage2_combines_weighted_appearance_normal_and_scaling(self):
+        weight = torch.nn.Parameter(torch.tensor(1.0))
+        optimizer = torch.optim.SGD([weight], lr=0.1)
+        gaussians = SimpleNamespace(optimizer=optimizer, update_learning_rate=Mock())
+        camera = SimpleNamespace(
+            image_name="camera", original_image=torch.ones(3, 2, 2), load_image=Mock(),
+        )
+        opt = SimpleNamespace(
+            num_render_views=1, use_light_refinement=False, densify=False,
+            image_mask=False, random_background=False, abs_grad=False, verbose=False,
+            lambda_normal=1.0, lambda_scaling=1.0, depth_normal_from_iter=1,
+        )
+        package = {"render": weight.expand(3, 2, 2), "normals": torch.ones(1),
+                   "visibility_filter": torch.tensor([True])}
+        with patch.object(train_abs, "_set_stage2_learning_rates"), \
+                patch.object(train_abs, "render", return_value=package), \
+                patch.object(train_abs, "appearance_losses",
+                             side_effect=lambda image, *args, **kwargs: (
+                                 image.mean() * kwargs["texture_weight"], {}
+                             )), \
+                patch.object(train_abs, "depth_normal_losses",
+                             side_effect=lambda *args: (weight * 2, {})) as normal, \
+                patch.object(train_abs, "scaling_losses",
+                             side_effect=lambda *args: (weight * 3, {})) as scaling, \
+                patch.object(train_abs, "tqdm", return_value=Mock()):
+            train_abs.train_stage(
+                SimpleNamespace(), gaussians, [camera], SimpleNamespace(load_all_images=True),
+                opt, SimpleNamespace(debug=False), torch.zeros(3), 1, "stage2", "l",
+                None, Mock(), 100, 0, -1, block_index=0,
+                texture_weights={id(camera): 0.1},
+            )
+        normal.assert_called_once()
+        scaling.assert_called_once()
+        self.assertAlmostEqual(weight.item(), 0.49, places=6)
+
+    def test_merge_voxels_preserves_coverage_and_one_whole_block_per_voxel(self):
+        positions = [
+            [[0.01, 0, 0], [0.02, 0, 0], [0.21, 0, 0], [-0.01, 0, 0]],
+            [[0.03, 0, 0], [0.04, 0, 0], [0.31, 0, 0], [-0.02, 0, 0]],
+            [[0.05, 0, 0], [0.41, 0, 0]],
+        ]
+        opt = SimpleNamespace(
+            gt_depth=False, merge_voxel_size=0.1, optimizer_type="default", ins_feature_dim=16,
+        )
+        with tempfile.TemporaryDirectory() as output:
+            paths = []
+            for block_id, xyz in enumerate(positions):
+                xyz = torch.tensor(xyz, dtype=torch.float32)
+                labels = torch.tensor(
+                    [[block_id, index] for index in range(len(xyz))], dtype=torch.float32,
+                )
+                block = SimpleNamespace(
+                    active_sh_degree=0, spatial_lr_scale=1.0,
+                    **{name: torch.nn.Parameter(xyz if name == "_xyz" else labels.clone())
+                       for name in train_abs.GAUSSIAN_ATTRIBUTES},
+                )
+                path = os.path.join(output, f"block_{block_id}.pth")
+                train_abs.save_block(path, block, "signature", [], False)
+                paths.append(path)
+
+            single = train_abs.merge_block_gaussians(
+                paths[:1], "signature", [[]], SimpleNamespace(sh_degree=0), opt,
+            )
+            torch.testing.assert_close(single._xyz, torch.tensor(positions[0]))
+
+            choices = set()
+            for seed in range(10):
+                with torch.random.fork_rng(devices=[]):
+                    torch.manual_seed(seed)
+                    model = train_abs.merge_block_gaussians(
+                        paths, "signature", [[], [], []], SimpleNamespace(sh_degree=0), opt,
+                    )
+                cells = torch.floor(model._xyz.detach().double() / 0.1).long()
+                labels = model._features_dc.detach().long()
+                self.assertEqual(set(cells[:, 0].tolist()), {-1, 0, 2, 3, 4})
+                for cell in cells[:, 0].unique().tolist():
+                    selected = labels[cells[:, 0] == cell]
+                    self.assertEqual(len(selected[:, 0].unique()), 1)
+                    block_id = selected[0, 0].item()
+                    expected = {
+                        index for index, point in enumerate(positions[block_id])
+                        if torch.floor(torch.tensor(point[0], dtype=torch.float32).double() / 0.1).item() == cell
+                    }
+                    self.assertEqual(set(selected[:, 1].tolist()), expected)
+                    if cell == 0:
+                        choices.add(block_id)
+                for name in train_abs.GAUSSIAN_ATTRIBUTES[1:]:
+                    torch.testing.assert_close(getattr(model, name), model._features_dc)
+            self.assertGreater(len(choices), 1)
+
+    def test_spatial_merge_rejects_legacy_checkpoint_and_invalid_voxel_size(self):
+        opt = SimpleNamespace(
+            gt_depth=False, merge_voxel_size=0.1, optimizer_type="default", ins_feature_dim=16,
+        )
+        with tempfile.TemporaryDirectory() as output:
+            path = os.path.join(output, "old.pth")
+            torch.save({"signature": "signature"}, path)
+            with self.assertRaisesRegex(ValueError, "retrain the block"):
+                train_abs.merge_block_gaussians(
+                    [path], "signature", [[]], SimpleNamespace(sh_degree=0), opt,
+                )
+            for size in (0, -0.1, float("nan"), float("inf")):
+                opt.merge_voxel_size = size
+                with self.assertRaisesRegex(ValueError, "finite and positive"):
+                    train_abs.merge_block_gaussians(
+                        [path], "signature", [[]], SimpleNamespace(sh_degree=0), opt,
+                    )
+
+    def test_merge_voxel_size_does_not_change_block_signatures(self):
+        parser = ArgumentParser()
+        group = OptimizationParams(parser)
+        self.assertEqual(group.extract(parser.parse_args([])).merge_voxel_size, 0.1)
+        self.assertEqual(group.extract(parser.parse_args(["--merge_voxel_size", "0.2"])).merge_voxel_size, 0.2)
+        with tempfile.TemporaryDirectory() as output:
+            path = os.path.join(output, "stage1.pth")
+            with open(path, "wb") as file:
+                file.write(b"stage1")
+            dataset = SimpleNamespace(value=1)
+            pipe = SimpleNamespace(debug=False)
+            opt = SimpleNamespace(merge_voxel_size=0.1)
+            before = train_abs.block_run_signature(path, [], dataset, opt, pipe)
+            legacy_before = train_block.block_run_signature(path, [], dataset, opt, pipe)
+            opt.merge_voxel_size = 0.2
+            self.assertEqual(before, train_abs.block_run_signature(path, [], dataset, opt, pipe))
+            self.assertEqual(legacy_before, train_block.block_run_signature(path, [], dataset, opt, pipe))
+            with self.assertRaisesRegex(ValueError, "merge_voxel_size"):
+                train_block.training(None, opt, None, [])
+
+    def test_num_render_views_argument_and_legacy_block_rejection(self):
+        parser = ArgumentParser()
+        group = OptimizationParams(parser)
+        self.assertEqual(group.extract(parser.parse_args([])).num_render_views, 1)
+        self.assertEqual(group.extract(parser.parse_args(["--num_render_views", "5"])).num_render_views, 5)
+        with self.assertRaisesRegex(ValueError, "num_render_views"):
+            train_block.training(None, SimpleNamespace(num_render_views=5), None, [])
+
+    def test_multiple_views_train_each_light_embedding(self):
+        weight = torch.nn.Parameter(torch.tensor(1.0))
+        gaussians = SimpleNamespace(
+            optimizer=torch.optim.SGD([weight], lr=0.1), update_learning_rate=Mock(),
+        )
+        cameras = [
+            SimpleNamespace(image_name=f"{i}.png", original_image=torch.ones(3, 2, 2),
+                            load_image=Mock())
+            for i in range(3)
+        ]
+        embeddings = torch.nn.Embedding(3, 1)
+        torch.nn.init.zeros_(embeddings.weight)
+        light_optimizer = torch.optim.SGD(embeddings.parameters(), lr=0.1)
+        opt = SimpleNamespace(
+            num_render_views=3, use_light_refinement=True, image_mask=False,
+            random_background=False, abs_grad=False, verbose=False,
+        )
+
+        def refine(image, camera_index):
+            return image + embeddings.weight[camera_index]
+
+        with patch.object(train_abs, "_light_refinement_lr_schedule",
+                          return_value=lambda iteration: 0.3), \
+                patch.object(train_abs, "render",
+                             side_effect=lambda *args, **kwargs: {"render": weight.expand(3, 2, 2)}), \
+                patch.object(train_abs, "appearance_losses",
+                             side_effect=lambda image, *args, **kwargs: (
+                                 kwargs["refined_image"].mean(), {}
+                             )), \
+                patch.object(train_abs, "tqdm", return_value=Mock()):
+            train_abs.train_stage(
+                SimpleNamespace(), gaussians, cameras, SimpleNamespace(load_all_images=True),
+                opt, SimpleNamespace(debug=False), torch.zeros(3), 1, "stage1", "l",
+                None, Mock(), 100, 0, -1, light_refinement=refine,
+                light_optimizer=light_optimizer,
+                light_camera_indices={camera.image_name: i for i, camera in enumerate(cameras)},
+                light_camera_names=[camera.image_name for camera in cameras],
+            )
+
+        torch.testing.assert_close(embeddings.weight.detach(), torch.full((3, 1), -0.1))
+
+    def test_multiple_views_update_each_depth_calibration(self):
+        weight = torch.nn.Parameter(torch.tensor(1.0))
+        gaussians = SimpleNamespace(
+            optimizer=torch.optim.SGD([weight], lr=0.1), update_learning_rate=Mock(),
+        )
+        cameras = [
+            SimpleNamespace(
+                image_name=f"{i}.png", original_image=torch.ones(3, 2, 2),
+                gt_depth_scale=torch.nn.Parameter(torch.tensor(1.0)),
+                gt_depth_shift=torch.nn.Parameter(torch.tensor(0.0)), load_image=Mock(),
+            )
+            for i in range(3)
+        ]
+        depth_optimizer = torch.optim.SGD(
+            [parameter for camera in cameras
+             for parameter in (camera.gt_depth_scale, camera.gt_depth_shift)], lr=0.3,
+        )
+        opt = SimpleNamespace(
+            num_render_views=3, use_light_refinement=False, image_mask=False,
+            random_background=False, abs_grad=False, verbose=False, lambda_gt_depth_normal=0,
+        )
+        with patch.object(train_abs, "render",
+                          side_effect=lambda *args, **kwargs: {"render": weight.expand(3, 2, 2)}), \
+                patch.object(train_abs, "appearance_losses",
+                             side_effect=lambda image, *args, **kwargs: (image.mean(), {})), \
+                patch.object(train_abs, "load_gt_depth", return_value=torch.ones(1, 2, 2)), \
+                patch.object(train_abs, "gt_depth_losses",
+                             side_effect=lambda camera, *args, **kwargs: (
+                                 camera.gt_depth_scale + camera.gt_depth_shift, {}
+                             )) as depth_losses, \
+                patch.object(train_abs, "tqdm", return_value=Mock()):
+            train_abs.train_stage(
+                SimpleNamespace(), gaussians, cameras, SimpleNamespace(load_all_images=True),
+                opt, SimpleNamespace(debug=False), torch.zeros(3), 2001, "stage1", "l",
+                depth_optimizer, Mock(), 100, 0, -1, first_iter=2000,
+            )
+
+        self.assertEqual(depth_losses.call_count, 3)
+        for camera in cameras:
+            self.assertAlmostEqual(camera.gt_depth_scale.item(), 0.9, places=6)
+            self.assertAlmostEqual(camera.gt_depth_shift.item(), -0.1, places=6)
+
+    def test_adjacent_views_average_gradients_and_update_densification_once(self):
+        weight = torch.nn.Parameter(torch.tensor(1.0))
+        optimizer = torch.optim.SGD([weight], lr=0.1)
+        gaussians = SimpleNamespace(optimizer=optimizer, update_learning_rate=Mock())
+        cameras = [
+            SimpleNamespace(image_name=f"{i}.png", original_image=torch.ones(3, 2, 2),
+                            load_image=Mock())
+            for i in range(3)
+        ]
+        opt = SimpleNamespace(
+            num_render_views=3, densify=True, densification_interval=1,
+            opacity_reset_interval=100, densify_until_iter=2, densify_from_iter=10,
+            use_light_refinement=False, image_mask=False, random_background=False,
+            abs_grad=False, verbose=False, lambda_normal=0, lambda_scaling=0,
+        )
+        strategy = Mock()
+        strategy.key_for_gradient = "means2d"
+        strategy.absgrad = False
+        recorded = []
+        strategy._update_state.side_effect = lambda p, s, info, packed: recorded.append(
+            info["means2d"].grad.item()
+        )
+        strategy.step_post_backward.side_effect = lambda p, o, s, step, info, packed: recorded.append(
+            info["means2d"].grad.item()
+        )
+        seen = []
+
+        def fake_render(camera, *args, **kwargs):
+            seen.append(camera.image_name)
+            coefficient = int(camera.image_name[0]) + 1
+            means2d = torch.tensor(0.0, requires_grad=True)
+            image = (weight + means2d).expand(3, 2, 2) * coefficient
+            return {"render": image, "info": {"means2d": means2d}}
+
+        with patch.object(train_abs, "_set_stage2_learning_rates"), \
+                patch.object(train_abs, "setup_densification",
+                             return_value=(strategy, {}, {}, {})), \
+                patch.object(train_abs, "sync_densification_parameters"), \
+                patch.object(train_abs, "render", side_effect=fake_render), \
+                patch.object(train_abs, "appearance_losses",
+                             side_effect=lambda image, *args, **kwargs: (image.mean(), {})), \
+                patch.object(train_abs, "tqdm", return_value=Mock()):
+            gaussians.get_xyz = torch.ones(1, 3)
+            train_abs.train_stage(
+                SimpleNamespace(cameras_extent=1), gaussians, cameras,
+                SimpleNamespace(load_all_images=True), opt, SimpleNamespace(debug=False),
+                torch.zeros(3), 1, "stage2", "l", None, Mock(), 100, 0, -1,
+                block_index=0,
+            )
+
+        self.assertEqual(seen, ["0.png", "1.png", "2.png"])
+        self.assertAlmostEqual(weight.item(), 0.8)
+        self.assertEqual(strategy.step_pre_backward.call_count, 3)
+        self.assertEqual(strategy._update_state.call_count, 2)
+        strategy.step_post_backward.assert_called_once()
+        for actual, expected in zip(recorded, (1.0, 2.0, 3.0)):
+            self.assertAlmostEqual(actual, expected, places=6)
+
     def test_abs_grad_argument(self):
         parser = ArgumentParser()
         group = OptimizationParams(parser)
@@ -67,8 +452,8 @@ class AbsDensificationTests(unittest.TestCase):
         with patch.object(train_abs, "l1_loss", side_effect=capture_l1), \
                 patch.object(train_abs, "ssim", side_effect=capture_ssim):
             train_abs.appearance_losses(
-                rendered, target, None, {}, SimpleNamespace(image_name="camera"), None,
-                opt, 1, image_only=True, refined_image=refined,
+                rendered, target, None, SimpleNamespace(image_name="camera"),
+                opt, refined_image=refined,
             )
 
         self.assertIs(l1_inputs[0][0], refined)
@@ -220,8 +605,7 @@ class AbsDensificationTests(unittest.TestCase):
         rendered = torch.full((3, 4, 4), 0.4)
 
         def capture_appearance(*args, **kwargs):
-            self.assertEqual(len(args), 8)
-            self.assertFalse(kwargs["image_only"])
+            self.assertEqual(len(args), 5)
             return kwargs["refined_image"].mean(), {}
 
         with patch.object(train_abs, "render", return_value={"render": rendered}), \
@@ -265,8 +649,7 @@ class AbsDensificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as output:
             scene = SimpleNamespace(model_path=output, save=Mock())
             def capture_appearance(*args, **kwargs):
-                self.assertEqual(len(args), 8)
-                self.assertTrue(kwargs["image_only"])
+                self.assertEqual(len(args), 5)
                 return kwargs["refined_image"].mean(), {}
 
             with patch.object(train_abs, "render", return_value={"render": rendered}), \
@@ -377,6 +760,46 @@ class AbsDensificationTests(unittest.TestCase):
             self.assertNotEqual(before, light_enabled)
             with self.assertRaisesRegex(ValueError, "supported by train_abs.py"):
                 train_block.training(None, SimpleNamespace(use_light_refinement=True), None, [])
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for gsplat rasterization")
+    def test_adjacent_views_refine_with_real_gsplat(self):
+        parser = ArgumentParser()
+        opt = OptimizationParams(parser).extract(parser.parse_args([
+            "--num_render_views", "2", "--use_light_refinement", "False",
+            "--densify", "True", "--abs_grad", "True", "--verbose", "False",
+            "--densify_from_iter", "0", "--densify_until_iter", "3",
+            "--densification_interval", "1", "--densify_grad_threshold", "-1",
+            "--lambda_normal", "0", "--lambda_scaling", "0",
+        ]))
+        opt.margin = 0
+        model = train_abs.GaussianModel(0, "default", opt)
+        model._xyz = torch.nn.Parameter(torch.tensor([[0., 0., 3.]], device="cuda"))
+        model._features_dc = torch.nn.Parameter(torch.zeros(1, 1, 3, device="cuda"))
+        model._features_rest = torch.nn.Parameter(torch.zeros(1, 0, 3, device="cuda"))
+        model._scaling = torch.nn.Parameter(torch.full((1, 3), -3., device="cuda"))
+        model._rotation = torch.nn.Parameter(torch.tensor([[1., 0., 0., 0.]], device="cuda"))
+        model._opacity = torch.nn.Parameter(torch.zeros(1, 1, device="cuda"))
+        model.spatial_lr_scale = 1
+        model.max_radii2D = torch.zeros(1, device="cuda")
+        model.training_setup(opt)
+        cameras = [
+            SimpleNamespace(
+                image_name=f"{i}.png", image_width=32, image_height=32,
+                FoVx=1., FoVy=1., world_view_transform=torch.eye(4, device="cuda"),
+                original_image=torch.full((3, 32, 32), 0.5, device="cuda"),
+                load_image=Mock(),
+            )
+            for i in range(2)
+        ]
+        with patch.object(train_abs, "tqdm", return_value=Mock()):
+            train_abs.train_stage(
+                SimpleNamespace(cameras_extent=10), model, cameras,
+                SimpleNamespace(load_all_images=True), opt, SimpleNamespace(debug=False),
+                torch.zeros(3, device="cuda"), 1, "stage2", "l", None, Mock(), 100,
+                0, -1, block_index=0,
+            )
+
+        self.assertGreater(model.get_xyz.shape[0], 1)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for gsplat rasterization")
     def test_strategy_refines_real_rasterization_and_preserves_optimizer(self):

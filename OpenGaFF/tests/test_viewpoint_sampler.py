@@ -24,6 +24,45 @@ class FakeCamera:
 
 
 class ViewpointSamplerTests(unittest.TestCase):
+    def test_adjacent_windows_use_sorted_image_names_and_clamp_at_ends(self):
+        cameras = [FakeCamera(f"{i}.png") for i in (4, 1, 5, 0, 3, 2)]
+        for camera in cameras:
+            camera.image_name = Path(camera.image_path).name
+        sampler = ViewpointSampler(cameras)
+        with patch("utils.viewpoint_sampler.load_camera_image", return_value=True):
+            for center, size, expected in (
+                (0, 5, [0, 1, 2, 3, 4]),
+                (3, 5, [1, 2, 3, 4, 5]),
+                (5, 5, [1, 2, 3, 4, 5]),
+                (2, 4, [1, 2, 3, 4]),
+                (2, 9, [0, 1, 2, 3, 4, 5]),
+                (2, 1, [2]),
+            ):
+                anchor = next(camera for camera in cameras if camera.image_name == f"{center}.png")
+                with patch.object(sampler, "next", return_value=anchor):
+                    actual_center, window = sampler.next_window(size)
+                self.assertIs(actual_center, anchor)
+                self.assertEqual([int(camera.image_name[0]) for camera in window], expected)
+            with self.assertRaisesRegex(ValueError, "positive"):
+                sampler.next_window(0)
+
+    def test_window_replaces_missing_neighbor_and_unloads_unused_images(self):
+        cameras = [FakeCamera(f"{i}.png") for i in range(5)]
+        for camera in cameras:
+            camera.image_name = camera.image_path
+            camera.unload_image = unittest.mock.Mock()
+        sampler = ViewpointSampler(cameras)
+        sampler.stack = cameras.copy()
+        with patch.object(sampler, "next", return_value=cameras[3]), \
+                patch("utils.viewpoint_sampler.load_camera_image",
+                      side_effect=lambda camera: camera is not cameras[4]), \
+                self.assertWarnsRegex(UserWarning, "skipping"):
+            center, window = sampler.next_window(3, unload_unused=True)
+        self.assertIs(center, cameras[3])
+        self.assertEqual(window, cameras[1:4])
+        self.assertNotIn(cameras[4], sampler.cameras)
+        self.assertNotIn(cameras[4], sampler.stack)
+
     def test_missing_image_is_skipped_and_not_sampled_again(self):
         with tempfile.TemporaryDirectory() as directory:
             missing = FakeCamera(Path(directory) / "missing.png")

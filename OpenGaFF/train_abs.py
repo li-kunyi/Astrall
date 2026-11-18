@@ -145,8 +145,8 @@ def gt_depth_losses(viewpoint_cam, gt_depth, image_mask, render_pkg, opt, loss_w
     if rendered_depth.shape != gt_depth.shape or gt_depth.ndim != 3 or gt_depth.shape[0] != 1:
         raise ValueError(f"Depth shapes differ for {viewpoint_cam.image_name}: "
                          f"{tuple(gt_depth.shape)} vs {tuple(rendered_depth.shape)}")
-    valid = torch.isfinite(gt_depth[0]) & (gt_depth[0] > 0)
-    valid = valid & torch.isfinite(rendered_depth[0]) & (rendered_depth[0] > 0)
+    valid = torch.isfinite(gt_depth[0]) & (gt_depth[0] > 0.1)
+    valid = valid & torch.isfinite(rendered_depth[0]) & (rendered_depth[0] > 0.1)
     if image_mask is not None:
         valid = valid & image_mask
     corrected = viewpoint_cam.gt_depth_scale * gt_depth + viewpoint_cam.gt_depth_shift
@@ -157,7 +157,7 @@ def gt_depth_losses(viewpoint_cam, gt_depth, image_mask, render_pkg, opt, loss_w
         loss_mask[:, :opt.margin] = False
         loss_mask[:, -opt.margin:] = False
     if not loss_mask.any():
-        raise ValueError(f"No valid depth supervision pixels for {viewpoint_cam.image_name}")
+        return 0.0, {"gt_depth_loss": 0.0}
 
     depth_loss = l1_loss(1/(rendered_depth[0][loss_mask]+1e-8), 1/(corrected[0][loss_mask]+1e-8))
     total = loss_weight_scale * opt.lambda_gt_depth * depth_loss
@@ -167,13 +167,15 @@ def gt_depth_losses(viewpoint_cam, gt_depth, image_mask, render_pkg, opt, loss_w
         if rendered_normal is None:
             raise RuntimeError("GT depth normal supervision requires rendered normals from gsplat")
         depth_normal, _ = depth_to_normal(viewpoint_cam, corrected, world_frame=True)
+        rendered_depth_normal, _ = depth_to_normal(viewpoint_cam, rendered_depth, world_frame=True)
+
         normal_mask = torch.zeros_like(valid)
         normal_mask[1:-1, 1:-1] = (
             valid[1:-1, 1:-1] & valid[:-2, 1:-1] & valid[2:, 1:-1]
             & valid[1:-1, :-2] & valid[1:-1, 2:]
         )
         gt_normal_loss = normal_consistency_loss(
-            rendered_normal, depth_normal, margin=opt.margin, mask=normal_mask
+            rendered_depth_normal, depth_normal, margin=opt.margin, mask=normal_mask
         )
         total = total + loss_weight_scale * opt.lambda_gt_depth_normal * gt_normal_loss
         metrics["gt_depth_normal_loss"] = gt_normal_loss
@@ -222,8 +224,79 @@ def save_depth_calibration(checkpoint, keyed_cameras, optimizer):
     }, os.path.join(checkpoint, "gt_depth_calibration.pth"))
 
 
-def appearance_losses(image, gt_image, image_mask, render_pkg, viewpoint_cam, gaussians, opt, iteration,
-                      image_only=False, refined_image=None):
+def texture_score(gray, mask, image_name):
+    if not torch.isfinite(gray).all():
+        raise ValueError(f"Non-finite image values in texture analysis: {image_name}")
+    if mask is None:
+        mask = torch.ones_like(gray, dtype=torch.bool)
+
+    horizontal_valid = mask[:, 1:] & mask[:, :-1]
+    vertical_valid = mask[1:, :] & mask[:-1, :]
+    count = horizontal_valid.sum() + vertical_valid.sum()
+    if count == 0:
+        raise ValueError(f"No valid adjacent pixels for texture analysis: {image_name}")
+
+    horizontal_second = (gray[:, 2:] - 2 * gray[:, 1:-1] + gray[:, :-2]).abs()
+    vertical_second = (gray[2:, :] - 2 * gray[1:-1, :] + gray[:-2, :]).abs()
+    horizontal_triples = mask[:, 2:] & mask[:, 1:-1] & mask[:, :-2]
+    vertical_triples = mask[2:, :] & mask[1:-1, :] & mask[:-2, :]
+    second_differences = torch.cat((
+        horizontal_second[horizontal_triples], vertical_second[vertical_triples],
+    ))
+    # Median absolute second difference of independent Gaussian noise is 1.652 * sigma.
+    noise = second_differences.median() / 1.652 if second_differences.numel() else gray.new_zeros(())
+
+    kernel = gray.new_tensor([[1, 2, 1], [2, 4, 2], [1, 2, 1]]).view(1, 1, 3, 3) / 16
+    valid = mask.to(gray.dtype)[None, None]
+    padded_valid = F.pad(valid, (1, 1, 1, 1), mode="replicate")
+    padded_image = F.pad((gray * mask)[None, None], (1, 1, 1, 1), mode="replicate")
+    smooth = (F.conv2d(padded_image, kernel) /
+              F.conv2d(padded_valid, kernel).clamp_min(1e-8))[0, 0]
+    horizontal = (smooth[:, 1:] - smooth[:, :-1]).abs()[horizontal_valid]
+    vertical = (smooth[1:, :] - smooth[:-1, :]).abs()[vertical_valid]
+    # The interior gradient variance after this filter is 3/32 of the noise variance.
+    energy = (horizontal.square().sum() + vertical.square().sum()) / count
+    return (energy - (3 / 32) * noise.square()).clamp_min(0).sqrt().item()
+
+
+def texture_weights_for_cameras(cameras, dataset, opt):
+    scores = []
+    available = []
+    for camera in cameras:
+        if not load_camera_image(camera):
+            warnings.warn(f"Camera image not found, skipping texture analysis: {camera.image_path}")
+            continue
+        image = camera.original_image.detach()
+        if image.ndim != 3 or image.shape[0] != 3:
+            raise ValueError(f"Expected an RGB image for texture analysis: {camera.image_name}")
+        mask = load_image_mask(camera, dataset).to(image.device) if opt.image_mask else None
+        margin = getattr(opt, "margin", 0)
+        if margin > 0:
+            image = image[:, margin:-margin, margin:-margin]
+            if mask is not None:
+                mask = mask[margin:-margin, margin:-margin]
+        gray = (image * image.new_tensor([0.299, 0.587, 0.114])[:, None, None]).sum(dim=0)
+        scores.append(texture_score(gray, mask, camera.image_name))
+        available.append(camera)
+        if not getattr(dataset, "load_all_images", True):
+            camera.unload_image()
+    if not available:
+        raise RuntimeError("No training cameras with available images remain for texture analysis")
+
+    ordered = torch.tensor(scores, dtype=torch.float64).sort().values
+    if ordered[0] == ordered[-1]:
+        weights = [1.0] * len(scores)
+    else:
+        values = torch.tensor(scores, dtype=torch.float64)
+        left = torch.searchsorted(ordered, values, right=False)
+        right = torch.searchsorted(ordered, values, right=True)
+        ranks = (left + right - 1).to(torch.float64) / (2 * (len(scores) - 1))
+        weights = (0.5 + 0.5 * ranks).tolist()
+    return {id(camera): weight for camera, weight in zip(available, weights)}
+
+
+def appearance_losses(image, gt_image, image_mask, viewpoint_cam, opt,
+                      refined_image=None, texture_weight=1.0):
     if refined_image is not None and refined_image.shape != image.shape:
         raise ValueError(
             f"Refined and rendered image shapes differ: {tuple(refined_image.shape)} vs {tuple(image.shape)}"
@@ -245,27 +318,23 @@ def appearance_losses(image, gt_image, image_mask, render_pkg, viewpoint_cam, ga
     else:
         Ll1 = l1_loss(l1_image_crop, gt_image_crop)
     ssim_value = ssim(image_crop, gt_image_crop, mask=image_mask_crop)
-    loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value)
-    metrics = {"l1_loss": Ll1}
+    loss = texture_weight * ((1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value))
+    return loss, {"l1_loss": Ll1, "texture_weight": texture_weight}
 
-    rendered_normal = render_pkg.get("normals")
-    if not image_only and rendered_normal is None and (opt.lambda_normal > 0 or opt.lambda_scaling > 0):
-        raise RuntimeError("Normal and scaling supervision requires gsplat normal rendering support")
-    
-    if not image_only and rendered_normal is not None and iteration >= opt.depth_normal_from_iter:
-        if not render_pkg["visibility_filter"].any():
-            raise RuntimeError(f"No Gaussians are visible for camera {viewpoint_cam.image_name}")
-        depth_normal, _ = depth_to_normal(viewpoint_cam, render_pkg["depth"], world_frame=True)
-        normal_loss = normal_consistency_loss(rendered_normal, depth_normal, margin=opt.margin)
-        loss = loss + opt.lambda_normal * normal_loss
-        render_pkg["rendered_normal"] = rendered_normal
-        render_pkg["depth_normals"] = depth_normal
-        scaling = gaussians.get_scaling[render_pkg["visibility_filter"]]
-        scaling_loss = torch.abs(scaling - scaling.mean(dim=1).view(-1, 1)).mean()
-        loss = loss + opt.lambda_scaling * scaling_loss
-        metrics["normal_loss"] = normal_loss
-        metrics["scaling_loss"] = scaling_loss
-    return loss, metrics
+
+def depth_normal_losses(render_pkg, viewpoint_cam, opt):
+    rendered_normal = render_pkg["normals"]
+    depth_normal, _ = depth_to_normal(viewpoint_cam, render_pkg["depth"], world_frame=True)
+    normal_loss = normal_consistency_loss(rendered_normal, depth_normal, margin=opt.margin)
+    render_pkg["rendered_normal"] = rendered_normal
+    render_pkg["depth_normals"] = depth_normal
+    return opt.lambda_normal * normal_loss, {"normal_loss": normal_loss}
+
+
+def scaling_losses(render_pkg, gaussians, opt):
+    scaling = gaussians.get_scaling[render_pkg["visibility_filter"]]
+    scaling_loss = (torch.relu(scaling.max(dim=1).values - 0.1).square()).mean()
+    return opt.lambda_scaling * scaling_loss, {"scaling_loss": scaling_loss}
 
 
 def instance_losses(viewpoint_cam, gaussians, pipe, bg, dataset, opt, level, image_mask, render_pkg):
@@ -302,7 +371,7 @@ def instance_losses(viewpoint_cam, gaussians, pipe, bg, dataset, opt, level, ima
 
 GAUSSIAN_ATTRIBUTES = ("_xyz", "_features_dc", "_features_rest", "_scaling", "_rotation", "_opacity")
 GAUSSIAN_STATS = ("max_radii2D", "xyz_gradient_accum", "denom")
-STAGE2_LEARNING_RATE_SCALE = 0.1
+STAGE2_LEARNING_RATE_SCALE = 1.0
 STRATEGY_PARAMETERS = {
     "means": ("_xyz", "xyz"),
     "scales": ("_scaling", "scaling"),
@@ -393,8 +462,11 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
-def block_run_signature(stage1_file, blocks, dataset, opt, pipe):
+def block_run_signature(stage1_file, blocks, dataset, opt, pipe, texture_weights=None):
     optimization = vars(opt).copy()
+    optimization.pop("merge_voxel_size", None)
+    if optimization.get("num_render_views", 1) == 1:
+        optimization.pop("num_render_views", None)
     use_light_refinement = optimization.pop("use_light_refinement", False)
     if not use_light_refinement:
         for suffix in (1, 2, 3):
@@ -414,6 +486,11 @@ def block_run_signature(stage1_file, blocks, dataset, opt, pipe):
             "architecture": "residual_cnn_v1",
             "embedding_dim": LightRefinement.embedding_dim,
         }
+    if texture_weights is not None:
+        config["texture_weights"] = [
+            [(camera.image_name, texture_weights.get(id(camera))) for camera in block]
+            for block in blocks
+        ]
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
 
 
@@ -457,6 +534,7 @@ def save_block(path, block, signature, cameras, gt_depth,
         raise ValueError("Light-refinement checkpoint requires the training camera names")
     state = {
         "signature": signature,
+        "merge_format": "spatial_voxel_v1",
         "active_sh_degree": block.active_sh_degree,
         "spatial_lr_scale": block.spatial_lr_scale,
         "gaussians": {name: getattr(block, name).detach().cpu() for name in GAUSSIAN_ATTRIBUTES},
@@ -485,6 +563,8 @@ def load_block(path, signature, cameras, gt_depth, restore_depth=True):
     state = torch.load(path, map_location="cpu")
     if state["signature"] != signature:
         raise ValueError(f"Stage 2 block checkpoint does not match the current run: {path}")
+    if state.get("merge_format") != "spatial_voxel_v1":
+        raise ValueError(f"Stage 2 block checkpoint predates spatial merging; retrain the block: {path}")
     calibration = state["depth_calibration"]
     if gt_depth:
         if calibration is None or len(calibration) != len(cameras):
@@ -500,7 +580,14 @@ def load_block(path, signature, cameras, gt_depth, restore_depth=True):
 
 
 def merge_block_gaussians(paths, signature, blocks, dataset, opt):
+    voxel_size = opt.merge_voxel_size
+    if not math.isfinite(voxel_size) or voxel_size <= 0:
+        raise ValueError("merge_voxel_size must be finite and positive")
+    if not paths or len(paths) != len(blocks):
+        raise ValueError("Stage 2 block paths and camera lists must be non-empty and match")
     merged = {name: [] for name in GAUSSIAN_ATTRIBUTES}
+    voxel_coords = []
+    counts = []
     active_sh_degree = None
     spatial_lr_scale = None
     for path, cameras in zip(paths, blocks):
@@ -510,8 +597,43 @@ def merge_block_gaussians(paths, signature, blocks, dataset, opt):
             raise ValueError(f"Inconsistent Gaussian metadata in block checkpoint: {path}")
         active_sh_degree = state["active_sh_degree"]
         spatial_lr_scale = state["spatial_lr_scale"]
+        xyz = state["gaussians"]["_xyz"]
+        if xyz.ndim != 2 or xyz.shape[1] != 3:
+            raise ValueError(f"Invalid Gaussian positions in block checkpoint: {path}")
+        cells = torch.floor(xyz.to(torch.float64) / voxel_size)
+        if not torch.isfinite(cells).all() or (cells.abs() >= 2**62).any():
+            raise ValueError(f"Invalid Gaussian voxel coordinates in block checkpoint: {path}")
+        counts.append(len(xyz))
+        voxel_coords.append(cells.to(torch.int64))
         for name in GAUSSIAN_ATTRIBUTES:
-            merged[name].append(state["gaussians"][name])
+            tensor = state["gaussians"][name]
+            if tensor.shape[0] != len(xyz):
+                raise ValueError(f"Inconsistent Gaussian attribute lengths in block checkpoint: {path}")
+            merged[name].append(tensor)
+    if sum(counts) == 0:
+        raise ValueError("No Gaussians remain in stage 2 block checkpoints")
+
+    if len(paths) > 1:
+        if sum(counts) > (2**63 - 1) // len(paths):
+            raise ValueError("Too many Gaussian/block pairs for spatial merging")
+        _, voxel_ids = torch.unique(
+            torch.cat(voxel_coords), dim=0, return_inverse=True,
+        )
+        num_voxels = int(voxel_ids.max().item()) + 1
+        block_ids = torch.repeat_interleave(torch.arange(len(paths)), torch.tensor(counts))
+        pairs = torch.unique(voxel_ids * len(paths) + block_ids)
+        # A random pair ordering makes the first block in each voxel uniformly random.
+        shuffled_pairs = pairs[torch.randperm(len(pairs))]
+        pair_voxels = torch.div(shuffled_pairs, len(paths), rounding_mode="floor")
+        first = torch.full((num_voxels,), len(pairs), dtype=torch.long)
+        first.scatter_reduce_(
+            0, pair_voxels, torch.arange(len(pairs)), reduce="amin", include_self=True,
+        )
+        selected_blocks = shuffled_pairs[first] % len(paths)
+        masks = (selected_blocks[voxel_ids] == block_ids).split(counts)
+        for name in GAUSSIAN_ATTRIBUTES:
+            merged[name] = [tensor[mask] for tensor, mask in zip(merged[name], masks)]
+
     gaussians = GaussianModel(dataset.sh_degree, opt.optimizer_type, opt)
     gaussians.active_sh_degree = active_sh_degree
     gaussians.spatial_lr_scale = spatial_lr_scale
@@ -616,9 +738,14 @@ def train_stage(scene, gaussians, cameras, dataset, opt, pipe, background, itera
                 stage, level, depth_optimizer, tb_writer, test_every, step_offset, debug_from,
                 first_iter=0, saving_iterations=(), block_index=None,
                 light_refinement=None, light_optimizer=None, light_camera_indices=None,
-                light_camera_names=None, depth_cameras=None):
+                light_camera_names=None, depth_cameras=None, texture_weights=None):
     if stage == "stage2" and block_index is None:
         raise ValueError("A block index is required for stage2")
+    num_render_views = getattr(opt, "num_render_views", 1) if stage == "stage2" else 1
+    if num_render_views <= 0:
+        raise ValueError("num_render_views must be positive")
+    if texture_weights is None:
+        texture_weights = texture_weights_for_cameras(cameras, dataset, opt)
     if stage == "stage2":
         _set_stage2_learning_rates(gaussians, opt)
     use_light_refinement = (
@@ -652,50 +779,84 @@ def train_stage(scene, gaussians, cameras, dataset, opt, pipe, background, itera
 
         if iteration % 1000 == 0:
             gaussians.oneupSHdegree()
-        camera = sampler.next()
+        unload_images = not getattr(dataset, "load_all_images", True)
+        center_camera, render_cameras = sampler.next_window(
+            num_render_views, unload_unused=unload_images,
+        )
         if step - 1 == debug_from:
             pipe.debug = True
         bg = torch.rand((3), device="cuda") if opt.random_background else background
 
-        refining = strategy is not None and iteration < opt.densify_until_iter
-        render_pkg = render(camera, gaussians, pipe, bg, render_instance=False,
-                            render_normals=(
-                                stage != "stage1"
-                                or (use_gt_depth_loss and opt.lambda_gt_depth_normal > 0)
-                            ),
-                            absgrad=refining and opt.abs_grad)
-        image = render_pkg["render"]
-        refined_image = None
+        refining = strategy is not None and iteration < opt.densify_until_iter and opt.densify
         if use_light_refinement:
             current_light_lr = light_lr_schedule(iteration)
             for group in light_optimizer.param_groups:
                 group["lr"] = float(current_light_lr)
             light_optimizer.zero_grad(set_to_none=True)
-            camera_index = light_camera_indices.get(camera.image_name)
-            if camera_index is None:
-                raise ValueError(f"No light embedding index for camera {camera.image_name}")
-            refined_image = light_refinement(image, camera_index)
-        image_mask = load_image_mask(camera, dataset).to(image.device) if opt.image_mask else None
-        gt_image = camera.original_image.to(image.device)
-        render_pkg["gt_image"] = gt_image
+        view_count = len(render_cameras)
+        total_loss = None
+        metrics = {}
+        refinement_infos = []
+        center_render_pkg = center_gt_depth = None
+        for camera in render_cameras:
+            render_pkg = render(camera, gaussians, pipe, bg, render_instance=False,
+                                render_normals=(
+                                    stage != "stage1"
+                                    or (use_gt_depth_loss and opt.lambda_gt_depth_normal > 0)
+                                ),
+                                absgrad=refining and opt.abs_grad)
+            image = render_pkg["render"]
+            refined_image = None
+            if use_light_refinement:
+                camera_index = light_camera_indices.get(camera.image_name)
+                if camera_index is None:
+                    raise ValueError(f"No light embedding index for camera {camera.image_name}")
+                refined_image = light_refinement(image, camera_index)
+            image_mask = load_image_mask(camera, dataset).to(image.device) if opt.image_mask else None
+            gt_image = camera.original_image.to(image.device)
+            render_pkg["gt_image"] = gt_image
 
-        loss, metrics = appearance_losses(
-            image, gt_image, image_mask, render_pkg, camera, gaussians, opt, iteration,
-            image_only=stage == "stage1", refined_image=refined_image,
-        )
-
-        if use_gt_depth_loss:
-            gt_depth = load_gt_depth(camera, dataset).to(image.device)
-            depth_total, depth_metrics = gt_depth_losses(
-                camera, gt_depth, image_mask, render_pkg, opt,
-                loss_weight_scale=0.2 if stage == "stage1" else 1.0,
+            if id(camera) not in texture_weights:
+                raise ValueError(f"No texture weight for camera {camera.image_name}")
+            view_loss, view_metrics = appearance_losses(
+                image, gt_image, image_mask, camera, opt,
+                refined_image=refined_image, texture_weight=texture_weights[id(camera)],
             )
-            loss = loss + depth_total
-            metrics.update(depth_metrics)
 
-        if refining:
-            strategy.step_pre_backward(params, optimizers, state, iteration, render_pkg["info"])
-        loss.backward()
+            if stage != "stage1":
+                rendered_normal = render_pkg.get("normals")
+                if rendered_normal is None and (opt.lambda_normal > 0 or opt.lambda_scaling > 0):
+                    raise RuntimeError("Normal and scaling supervision requires gsplat normal rendering support")
+                if rendered_normal is not None and iteration >= opt.depth_normal_from_iter:
+                    if not render_pkg["visibility_filter"].any():
+                        raise RuntimeError(f"No Gaussians are visible for camera {camera.image_name}")
+                    normal_total, normal_metrics = depth_normal_losses(render_pkg, camera, opt)
+                    scaling_total, scaling_metrics = scaling_losses(render_pkg, gaussians, opt)
+                    view_loss = view_loss + normal_total + scaling_total
+                    view_metrics.update(normal_metrics)
+                    view_metrics.update(scaling_metrics)
+
+            gt_depth = None
+            if use_gt_depth_loss:
+                gt_depth = load_gt_depth(camera, dataset).to(image.device)
+                depth_total, depth_metrics = gt_depth_losses(
+                    camera, gt_depth, image_mask, render_pkg, opt,
+                    loss_weight_scale=0.2 if stage == "stage1" else 1.0,
+                )
+                view_loss = view_loss + depth_total
+                view_metrics.update(depth_metrics)
+
+            if refining:
+                strategy.step_pre_backward(params, optimizers, state, iteration, render_pkg["info"])
+                refinement_infos.append(render_pkg["info"])
+            (view_loss / view_count).backward()
+            total_loss = view_loss.detach() if total_loss is None else total_loss + view_loss.detach()
+            for name, value in view_metrics.items():
+                value = value.detach() if torch.is_tensor(value) else value
+                metrics[name] = metrics.get(name, 0) + value / view_count
+            if camera is center_camera:
+                center_render_pkg, center_gt_depth = render_pkg, gt_depth
+        loss = total_loss / view_count
 
         with torch.no_grad():
             if iteration % 10 == 0 or iteration == iterations:
@@ -704,22 +865,32 @@ def train_stage(scene, gaussians, cameras, dataset, opt, pipe, background, itera
             if iteration % 100 == 0:
                 metrics["loss"] = loss
                 training_report(tb_writer, step, metrics)
-            if iteration % test_every == 0 and stage == "stage3":
-                psnr_report(tb_writer, step, "train", cameras, scene, pipe, background)
+            # if iteration % test_every == 0 and stage == "stage3":
+            #     psnr_report(tb_writer, step, "train", cameras, scene, pipe, background)
 
             gaussians.optimizer.step()
             if use_light_refinement:
                 light_optimizer.step()
             if use_gt_depth_loss:
                 depth_optimizer.step()
-                camera.gt_depth_scale.clamp_(min=1e-6)
+                for camera in render_cameras:
+                    camera.gt_depth_scale.clamp_(min=1e-6)
                 depth_optimizer.zero_grad(set_to_none=True)
 
             gaussians.optimizer.zero_grad(set_to_none=True)
             if use_light_refinement:
                 light_optimizer.zero_grad(set_to_none=True)
             if refining:
-                strategy.step_post_backward(params, optimizers, state, iteration, render_pkg["info"], packed=False)
+                # Restore per-view screen-space gradients for gsplat's densification statistics.
+                for info in refinement_infos:
+                    means2d = info[strategy.key_for_gradient]
+                    gradient = means2d.absgrad if strategy.absgrad else means2d.grad
+                    gradient.mul_(view_count)
+                for info in refinement_infos[:-1]:
+                    strategy._update_state(params, state, info, packed=False)
+                strategy.step_post_backward(
+                    params, optimizers, state, iteration, refinement_infos[-1], packed=False,
+                )
                 sync_densification_parameters(gaussians, params)
                 if gaussians.get_xyz.shape[0] == 0:
                     raise RuntimeError(f"All Gaussians were pruned during {stage} at iteration {iteration}")
@@ -742,6 +913,7 @@ def train_stage(scene, gaussians, cameras, dataset, opt, pipe, background, itera
                 scene.save(iteration)
 
             if iteration % 100 == 0 and opt.verbose:
+                camera, render_pkg, gt_depth = center_camera, center_render_pkg, center_gt_depth
                 if "depth_normals" not in render_pkg:
                     render_pkg["depth_normals"], _ = depth_to_normal(camera, render_pkg["depth"], world_frame=True)
                 if use_gt_depth_loss:
@@ -754,14 +926,19 @@ def train_stage(scene, gaussians, cameras, dataset, opt, pipe, background, itera
                 else:
                     visualizer_rgb(render_pkg, step, scene.model_path)
 
-        if not getattr(dataset, "load_all_images", True):
-            camera.unload_image()
+        if unload_images:
+            for camera in render_cameras:
+                camera.unload_image()
 
     progress.close()
 
 
 def training(dataset, opt, pipe, saving_iterations,
              level='l', checkpoint=None, debug_from=None, tb_writer=None, test_every=1000):
+    if not math.isfinite(opt.merge_voxel_size) or opt.merge_voxel_size <= 0:
+        raise ValueError("merge_voxel_size must be finite and positive")
+    if getattr(opt, "num_render_views", 1) <= 0:
+        raise ValueError("num_render_views must be positive")
     if (opt.iterations <= 0 or opt.num_blocks <= 0 or opt.block_iterations < 0
             or opt.finetune_iterations <= 0 or opt.visibility_batch_size <= 0):
         raise ValueError("Training iterations, num_blocks and visibility_batch_size must be positive; block_iterations may be 0")
@@ -772,6 +949,7 @@ def training(dataset, opt, pipe, saving_iterations,
 
     cameras = scene.getTrainCameras()
     blocks = partition_viewpoints(cameras, opt.num_blocks, opt.block_overlap)
+    texture_weights = texture_weights_for_cameras(cameras, dataset, opt)
     gaussians.training_setup(opt)
 
     stage1_path = os.path.join(scene.model_path, f"ckpt{opt.iterations}")
@@ -853,7 +1031,7 @@ def training(dataset, opt, pipe, saving_iterations,
                 saving_iterations=set(saving_iterations) | {opt.iterations // 2, opt.iterations},
                 light_refinement=light_refinement, light_optimizer=light_optimizer,
                 light_camera_indices=light_camera_indices, light_camera_names=camera_names,
-                depth_cameras=depth_cameras)
+                depth_cameras=depth_cameras, texture_weights=texture_weights)
     
     if first_iter == opt.iterations and (checkpoint is None or
                                          os.path.abspath(checkpoint) != os.path.abspath(stage1_path)):
@@ -868,7 +1046,7 @@ def training(dataset, opt, pipe, saving_iterations,
         scene.save(opt.iterations)
 
     # Stage 2 training
-    signature = block_run_signature(stage1_file, blocks, dataset, opt, pipe)
+    signature = block_run_signature(stage1_file, blocks, dataset, opt, pipe, texture_weights)
     block_paths = [os.path.join(block_dir, f"block_{index + 1:04d}.pth")
                    for index in range(len(blocks))]
     completed_blocks = 0
@@ -923,7 +1101,7 @@ def training(dataset, opt, pipe, saving_iterations,
                     "stage2", level, depth_optimizer, tb_writer, test_every, step, debug_from,
                     block_index=index, light_refinement=light_refinement,
                     light_optimizer=light_optimizer, light_camera_indices=light_camera_indices,
-                    light_camera_names=camera_names)
+                    light_camera_names=camera_names, texture_weights=texture_weights)
         
         save_block(
             block_path, block, signature, block_cameras, opt.gt_depth,
@@ -954,7 +1132,8 @@ def training(dataset, opt, pipe, saving_iterations,
     train_stage(scene, gaussians, cameras, dataset, opt, pipe, background, opt.finetune_iterations,
                 "stage3", level, depth_optimizer, tb_writer, test_every, step, debug_from,
                 light_refinement=light_refinement, light_optimizer=light_optimizer,
-                light_camera_indices=light_camera_indices, light_camera_names=camera_names)
+                light_camera_indices=light_camera_indices, light_camera_names=camera_names,
+                texture_weights=texture_weights)
 
     # Save final stage model and features
     final_path = os.path.join(scene.model_path, level, f"ckpt{opt.finetune_iterations}")

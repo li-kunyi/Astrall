@@ -150,6 +150,17 @@ prefix; `m` must not exceed the size of any preceding block.
    configured. Gaussians visible in multiple blocks appear once per block;
    Gaussians invisible to every block are not included.
 
+In `train_abs.py`, stage 3 instead partitions trained Gaussian centers into
+world-coordinate voxels of edge length `--merge_voxel_size` (default 0.1).
+For a voxel occupied by multiple blocks, one block is selected uniformly at
+random and all of its Gaussians in that voxel are retained. Gaussians in
+single-block voxels are retained, so every occupied voxel remains covered.
+This does not guarantee retention of every distinct Gaussian in a shared voxel.
+Changing only the voxel size does not require retraining stage 2. Older stage 2
+block checkpoints without the spatial-merge format must be retrained; use a new
+output directory or remove the old `stage2_blocks/` directory. This merge
+option is not supported by `train_block.py`.
+
 Pass `--gt_depth` to enable the existing GT-depth supervision (and provide the
 corresponding `depths/` PNGs); it is disabled by default. Stage 3 requires the
 existing instance masks and, when `--use_preprocessed_feature True`, extracted
@@ -167,6 +178,31 @@ optimizer state are saved with stage 1 and completed stage 2 checkpoints; the
 final network and camera embeddings are saved as `light_refinement.pth`.
 `train_block.py` does not support light refinement; pass
 `--use_light_refinement False` when using that script.
+
+In `train_abs.py`, `--num_render_views K` renders a window of K adjacent
+training images per iteration and optimizes their mean loss in one step.
+The default K=1 preserves single-view training. Views are ordered by image
+name; at the ends the window shifts inward, and for even K the extra neighbor
+is after the sampled view. Stage 2 selects neighbors within the current block.
+If fewer than K images are available, all available views are used.
+
+`train_abs.py` computes a per-image texture score once over the training set,
+using grayscale gradients inside the image margin and optional mask. It applies
+mask-normalized 3x3 Gaussian smoothing, estimates noise from the median absolute
+second difference, and subtracts estimated noise energy from the mean squared
+gradient before taking its square root. This reduces the influence of
+approximately independent image noise; very fine texture, correlated noise and
+small or fragmented masks can still be difficult to distinguish. If the mask
+contains no three adjacent pixels, noise correction is unavailable. The score's
+percentile rank maps to an appearance loss weight from 0.1 to 1; tied scores get
+the same weight. If all
+scores are equal, all weights are 1. This scales both L1 and SSIM, not depth,
+normal or scaling losses. TensorBoard logs the weight as
+`appearance/train/texture_weight`. The ranking is relative to the dataset,
+so uniformly poor exposure cannot be detected by this rule alone.
+For consistent training with the new scores, start from a new output directory:
+existing stage 1 checkpoints may have used the previous weights, and stage 2
+block checkpoints are rejected if their saved weights differ.
 
 Stage 1 checkpoints are written to `<output>/ckpt<iteration>/` and can be
 resumed with `--ckpt_path <output>/ckpt<iteration>`; only stage 1 checkpoints

@@ -379,7 +379,7 @@ def block_run_signature(stage1_file, blocks, dataset, opt, pipe):
         "dataset": vars(dataset),
         "optimization": {
             key: value for key, value in vars(opt).items()
-            if key not in ("abs_grad", "use_light_refinement")
+            if key not in ("abs_grad", "use_light_refinement", "num_render_views", "merge_voxel_size")
             and not key.startswith("light_refine_lr_")
         },
         "pipeline": {key: value for key, value in vars(pipe).items() if key != "debug"},
@@ -555,6 +555,10 @@ def train_stage(scene, gaussians, cameras, dataset, opt, pipe, background, itera
 
 def training(dataset, opt, pipe, saving_iterations,
              level='l', checkpoint=None, debug_from=None, tb_writer=None, test_every=1000):
+    if getattr(opt, "merge_voxel_size", 0.1) != 0.1:
+        raise ValueError("--merge_voxel_size is supported by train_abs.py, not train_block.py")
+    if getattr(opt, "num_render_views", 1) != 1:
+        raise ValueError("--num_render_views is supported by train_abs.py, not train_block.py")
     if getattr(opt, "use_light_refinement", False):
         raise ValueError("--use_light_refinement is supported by train_abs.py, not train_block.py")
     if (opt.iterations <= 0 or opt.num_blocks <= 0 or opt.block_iterations < 0

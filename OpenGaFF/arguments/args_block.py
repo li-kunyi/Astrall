@@ -52,7 +52,7 @@ class ParamGroup:
 
 class ModelParams(ParamGroup): 
     def __init__(self, parser, sentinel=False):
-        self.sh_degree = 3
+        self.sh_degree = 0
         self._source_path = ""
         self._model_path = ""
         self._images = "images"
@@ -84,16 +84,18 @@ class PipelineParams(ParamGroup):
 
 class OptimizationParams(ParamGroup):
     def __init__(self, parser):
-        self.iterations = 15_000
+        self.iterations = 10_000
         self.num_blocks = 8
         self.block_overlap = 0
-        self.block_iterations = 30_000  # each block training
-        self.finetune_iterations = 10_000
+        self.block_iterations = 15_000  # each block training
+        self.finetune_iterations = 15_000
         self.visibility_batch_size = 100_000
-        self.position_lr_init = 0.000005
-        self.position_lr_final = 0.00000005
+        self.num_render_views = 1
+        self.merge_voxel_size = 0.1
+        self.position_lr_init =  0.000005
+        self.position_lr_final = 0.0000005
         self.position_lr_delay_mult = 0.01
-        self.position_lr_max_steps = 30_000
+        self.position_lr_max_steps = 10_000
         self.feature_lr = 0.0025
         self.opacity_lr = 0.05
         self.scaling_lr = 0.005
@@ -102,12 +104,12 @@ class OptimizationParams(ParamGroup):
         self.ins_feature_lr = 0.005
         self.mlp_lr = 0.001
 
-        self.percent_dense = 0.01
+        self.percent_dense = 0.001
         self.lambda_dssim = 0.2
         self.lambda_normal = 0.02
         
-        self.depth_normal_from_iter = 7_000  # each block training
-        self.densification_interval = 200  # each block training
+        self.depth_normal_from_iter = 0  # each block training
+        self.densification_interval = 100  # each block training
         self.opacity_reset_interval = 30_000  # each block training
         self.densify_from_iter = 500  # each block training
         self.densify_until_iter = 15_000  # each block training
@@ -132,11 +134,11 @@ class OptimizationParams(ParamGroup):
 
         self.lambda_ins = 0.01
         self.lambda_cons = 0.1
-        self.lambda_scaling = 0.
+        self.lambda_scaling = 10.0
 
-        self.gt_depth = False
-        self.lambda_gt_depth = 10.0
-        self.lambda_gt_depth_normal = 0.02
+        self.gt_depth = True
+        self.lambda_gt_depth = 1.0
+        self.lambda_gt_depth_normal = 0.05
         self.gt_depth_lr = 0.05
 
         # Stage 2: Semantic Training
