@@ -82,6 +82,51 @@ def wavelet_high_frequency_loss(network_output, gt, weights=(0.1, 0.6, 0.3)):
     return weights[0] * low_loss + weights[1] * medium_loss + weights[2] * high_loss
 
 
+def masked_wavelet_detail_loss(network_output, gt, mask=None, noise_multiplier=3.0, noise_floor=0.01):
+    """Compare noise-thresholded GT detail with rendered two-level Haar coefficients."""
+    if network_output.shape != gt.shape or network_output.ndim != 3:
+        raise ValueError("Wavelet detail loss expects matching CHW images")
+    if min(gt.shape[-2:]) < 4:
+        raise ValueError("Wavelet detail loss requires images at least 4x4")
+    if not isfinite(noise_multiplier) or noise_multiplier < 0 or not isfinite(noise_floor) or noise_floor < 0:
+        raise ValueError("Wavelet noise multiplier and floor must be finite and non-negative")
+    if mask is None:
+        mask = torch.ones(gt.shape[-2:], dtype=torch.bool, device=gt.device)
+    if mask.shape != gt.shape[-2:] or mask.dtype != torch.bool or mask.device != gt.device:
+        raise ValueError("Wavelet mask must be a boolean HW tensor on the image device")
+
+    def valid_blocks(valid):
+        height, width = valid.shape
+        valid = F.pad(valid, (0, width % 2, 0, height % 2), value=False)
+        return (valid[0::2, 0::2] & valid[0::2, 1::2]
+                & valid[1::2, 0::2] & valid[1::2, 1::2])
+
+    valid_high = valid_blocks(mask)
+    valid_medium = valid_blocks(valid_high)
+    target_low, *target_high = _haar_decompose(gt.detach())
+    _, *target_medium = _haar_decompose(target_low)
+    output_low, *output_high = _haar_decompose(network_output)
+    _, *output_medium = _haar_decompose(output_low)
+
+    diagonal = target_high[2][:, valid_high].abs()
+    if diagonal.numel() == 0:
+        return network_output.sum() * 0
+    noise_sigma = diagonal.median() / 0.67448975
+    threshold = torch.maximum(noise_sigma * noise_multiplier, gt.new_tensor(noise_floor))
+
+    def detail_loss(output_bands, target_bands, valid):
+        count = valid.sum().clamp_min(1) * gt.shape[0] * len(target_bands)
+        loss = network_output.new_zeros(())
+        for output, target in zip(output_bands, target_bands):
+            clean_target = target.sign() * (target.abs() - threshold).clamp_min(0)
+            selected = valid.unsqueeze(0) & (target.abs() > threshold)
+            loss = loss + ((output - clean_target).abs() * selected).sum()
+        return loss / count
+
+    return (2 * detail_loss(output_medium, target_medium, valid_medium)
+            + detail_loss(output_high, target_high, valid_high)) / 3
+
+
 def fft_high_frequency_loss(network_output, gt, weights=(0.1, 0.6, 0.3)):
     """Complex FFT loss over equally spaced low, medium, and high radial bands."""
     if network_output.shape != gt.shape or network_output.ndim not in (3, 4):

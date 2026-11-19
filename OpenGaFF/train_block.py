@@ -379,7 +379,8 @@ def block_run_signature(stage1_file, blocks, dataset, opt, pipe):
         "dataset": vars(dataset),
         "optimization": {
             key: value for key, value in vars(opt).items()
-            if key not in ("abs_grad", "use_light_refinement", "num_render_views", "merge_voxel_size")
+            if key not in ("abs_grad", "use_light_refinement", "num_render_views", "merge_voxel_size",
+                           "lambda_wavelet_detail", "wavelet_noise_multiplier", "wavelet_noise_floor")
             and not key.startswith("light_refine_lr_")
         },
         "pipeline": {key: value for key, value in vars(pipe).items() if key != "debug"},
@@ -555,6 +556,10 @@ def train_stage(scene, gaussians, cameras, dataset, opt, pipe, background, itera
 
 def training(dataset, opt, pipe, saving_iterations,
              level='l', checkpoint=None, debug_from=None, tb_writer=None, test_every=1000):
+    for name, default in (("lambda_wavelet_detail", 0.05), ("wavelet_noise_multiplier", 3.0),
+                          ("wavelet_noise_floor", 0.01)):
+        if getattr(opt, name, default) != default:
+            raise ValueError(f"--{name} is supported by train_abs.py, not train_block.py")
     if getattr(opt, "merge_voxel_size", 0.1) != 0.1:
         raise ValueError("--merge_voxel_size is supported by train_abs.py, not train_block.py")
     if getattr(opt, "num_render_views", 1) != 1:

@@ -87,7 +87,7 @@ class OptimizationParams(ParamGroup):
         self.iterations = 10_000
         self.num_blocks = 8
         self.block_overlap = 0
-        self.block_iterations = 15_000  # each block training
+        self.block_iterations = 30_000  # each block training
         self.finetune_iterations = 15_000
         self.visibility_batch_size = 100_000
         self.num_render_views = 1
@@ -106,17 +106,21 @@ class OptimizationParams(ParamGroup):
 
         self.percent_dense = 0.001
         self.lambda_dssim = 0.2
+        self.lambda_wavelet_detail = 0.
+        self.wavelet_noise_multiplier = 3.0
+        self.wavelet_noise_floor = 0.01
         self.lambda_normal = 0.02
+        self.lambda_alpha = 0.5
         
-        self.depth_normal_from_iter = 0  # each block training
+        self.depth_normal_from_iter = 2000  # each block training
         self.densification_interval = 100  # each block training
         self.opacity_reset_interval = 30_000  # each block training
         self.densify_from_iter = 500  # each block training
-        self.densify_until_iter = 15_000  # each block training
+        self.densify_until_iter = 30_000  # each block training
         self.densify_grad_threshold = 0.0008  # 0.0002 if abs_grad = False
 
         self.abs_grad = True
-        self.random_background = False
+        self.random_background = True
         self.optimizer_type = "default"
         self.densify = True
 

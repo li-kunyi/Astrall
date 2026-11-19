@@ -186,23 +186,25 @@ name; at the ends the window shifts inward, and for even K the extra neighbor
 is after the sampled view. Stage 2 selects neighbors within the current block.
 If fewer than K images are available, all available views are used.
 
-`train_abs.py` computes a per-image texture score once over the training set,
-using grayscale gradients inside the image margin and optional mask. It applies
-mask-normalized 3x3 Gaussian smoothing, estimates noise from the median absolute
-second difference, and subtracts estimated noise energy from the mean squared
-gradient before taking its square root. This reduces the influence of
-approximately independent image noise; very fine texture, correlated noise and
-small or fragmented masks can still be difficult to distinguish. If the mask
-contains no three adjacent pixels, noise correction is unavailable. The score's
-percentile rank maps to an appearance loss weight from 0.1 to 1; tied scores get
-the same weight. If all
-scores are equal, all weights are 1. This scales both L1 and SSIM, not depth,
-normal or scaling losses. TensorBoard logs the weight as
-`appearance/train/texture_weight`. The ranking is relative to the dataset,
-so uniformly poor exposure cannot be detected by this rule alone.
-For consistent training with the new scores, start from a new output directory:
-existing stage 1 checkpoints may have used the previous weights, and stage 2
-block checkpoints are rejected if their saved weights differ.
+`train_abs.py` adds a two-level Haar detail loss in stages 2 and 3, comparing
+the raw rendered image with the original GT image inside the image margin.
+Only medium- and high-frequency coefficients are used, weighted 2:1. The
+optional image mask excludes any coefficient whose full support includes a
+masked or padded pixel; if no 2x2 support is valid, the loss is zero.
+GT detail coefficients are soft-thresholded using noise estimated from the
+finest diagonal band, and coefficients below the threshold do not contribute.
+This reduces approximately independent noise, but cannot reliably distinguish
+correlated noise or very fine texture. If GT contains exposure differences,
+raw-render detail supervision may also be affected.
+
+The multiplier increases linearly from zero at iteration 0 to
+`--lambda_wavelet_detail` (default 0.05) at the final iteration, restarting
+for every stage 2 block and for stage 3; set it to 0 to disable the loss.
+`--wavelet_noise_multiplier` (default 3.0) controls the estimated-noise
+threshold, and `--wavelet_noise_floor` (default 0.01 in Haar coefficient
+units for images in [0, 1]) sets its minimum. TensorBoard records `appearance/train/wavelet_detail_loss`
+and `appearance/train/wavelet_detail_weight`. These options are specific to
+`train_abs.py`; changing them requires retraining stage 2 blocks.
 
 Stage 1 checkpoints are written to `<output>/ckpt<iteration>/` and can be
 resumed with `--ckpt_path <output>/ckpt<iteration>`; only stage 1 checkpoints

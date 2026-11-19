@@ -355,6 +355,7 @@ class AbsDensificationTests(unittest.TestCase):
             opacity_reset_interval=100, densify_until_iter=2, densify_from_iter=10,
             use_light_refinement=False, image_mask=False, random_background=False,
             abs_grad=False, verbose=False, lambda_normal=0, lambda_scaling=0,
+            lambda_wavelet_detail=0, wavelet_noise_multiplier=3, wavelet_noise_floor=0.01,
         )
         strategy = Mock()
         strategy.key_for_gradient = "means2d"
@@ -595,6 +596,7 @@ class AbsDensificationTests(unittest.TestCase):
             use_light_refinement=True, densify=False, image_mask=False, random_background=False,
             abs_grad=False, verbose=False, margin=0, lambda_dssim=0.2,
             lambda_normal=0, lambda_scaling=0, num_blocks=1, iterations=1,
+            lambda_wavelet_detail=0, wavelet_noise_multiplier=3, wavelet_noise_floor=0.01,
             light_refine_lr_init_1=0.005, light_refine_lr_final_1=0.0005,
             light_refine_lr_init_2=0.0005, light_refine_lr_final_2=0.00005,
             light_refine_lr_init_3=0.00005, light_refine_lr_final_3=0.0000005,
