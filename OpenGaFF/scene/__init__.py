@@ -12,6 +12,7 @@
 import os
 import random
 import json
+import copy
 from utils.system_utils import searchForMaxIteration
 from scene.dataset_readers import sceneLoadTypeCallbacks
 from scene.gaussian_model import GaussianModel
@@ -22,7 +23,7 @@ class Scene:
 
     gaussians : GaussianModel
 
-    def __init__(self, dataset_args : ModelParams, gaussians : GaussianModel, load_iteration=None, shuffle=True, resolution_scales=[1.0], include_feature=False):
+    def __init__(self, dataset_args : ModelParams, gaussians : GaussianModel, load_iteration=None, shuffle=True, resolution_scales=[1.0], include_feature=False, camera_resolutions=None):
         """b
         :param path: Path to colmap scene main folder.
         """
@@ -71,11 +72,19 @@ class Scene:
 
         self.cameras_extent = scene_info.nerf_normalization["radius"]
 
-        for resolution_scale in resolution_scales:
+        if camera_resolutions is None:
+            camera_configs = [(scale, dataset_args, scale) for scale in resolution_scales]
+        else:
+            camera_configs = []
+            for resolution in dict.fromkeys(camera_resolutions):
+                camera_args = copy.copy(dataset_args)
+                camera_args.resolution = resolution
+                camera_configs.append((resolution, camera_args, 1.0))
+        for key, camera_args, resolution_scale in camera_configs:
             print("Loading Training Cameras")
-            self.train_cameras[resolution_scale] = cameraList_from_camInfos(scene_info.train_cameras, resolution_scale, dataset_args, scene_info.is_nerf_synthetic, False)
+            self.train_cameras[key] = cameraList_from_camInfos(scene_info.train_cameras, resolution_scale, camera_args, scene_info.is_nerf_synthetic, False)
             print("Loading Test Cameras")
-            self.test_cameras[resolution_scale] = cameraList_from_camInfos(scene_info.test_cameras, resolution_scale, dataset_args, scene_info.is_nerf_synthetic, True)
+            self.test_cameras[key] = cameraList_from_camInfos(scene_info.test_cameras, resolution_scale, camera_args, scene_info.is_nerf_synthetic, True)
 
         if self.loaded_iter:
             self.gaussians.load_ply(os.path.join(self.model_path,

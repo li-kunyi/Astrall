@@ -222,12 +222,49 @@ def save_depth_calibration(checkpoint, keyed_cameras, optimizer):
     }, os.path.join(checkpoint, "gt_depth_calibration.pth"))
 
 
+def remove_impulse_noise(image):
+    if image.ndim != 3 or image.shape[0] != 3:
+        raise ValueError("Denoising expects a 3-channel CHW image")
+    height, width = image.shape[-2:]
+    if height == 0 or width == 0:
+        return image.clone()
+    radius = 24
+    offsets = torch.arange(-radius, radius + 1, device=image.device, dtype=image.dtype)
+    spatial = torch.exp(-offsets.square() / (2 * 12.0 ** 2))
+    result = image
+    
+    padded = F.pad(result.unsqueeze(0), (radius, radius, radius, radius), mode="replicate").squeeze(0)
+    denoised = torch.empty_like(result)
+    for top in range(0, height, 256):
+        bottom = min(top + 256, height)
+        for left in range(0, width, 256):
+            right = min(left + 256, width)
+            center = result[:, top:bottom, left:right]
+            total = torch.zeros_like(center)
+            weight_sum = torch.zeros_like(center[0])
+            for y in range(2 * radius + 1):
+                neighbors = torch.stack([
+                    padded[:, top + y:bottom + y, left + x:right + x]
+                    for x in range(2 * radius + 1)
+                ])
+                difference = neighbors - center.unsqueeze(0)
+                weights = (spatial[y] * spatial[:, None, None] *
+                            torch.exp(-difference.square().mean(dim=1) / (2 * 0.15 ** 2)))
+                total = total + (weights.unsqueeze(1) * difference).sum(dim=0)
+                weight_sum = weight_sum + weights.sum(dim=0)
+            denoised[:, top:bottom, left:right] = center + total / weight_sum.unsqueeze(0)
+    result = denoised
+    return result
+
+
 def appearance_losses(image, gt_image, image_mask, viewpoint_cam, opt,
                       refined_image=None):
     if refined_image is not None and refined_image.shape != image.shape:
         raise ValueError(
             f"Refined and rendered image shapes differ: {tuple(refined_image.shape)} vs {tuple(image.shape)}"
         )
+    if getattr(opt, "denoise_gt_image", True):
+        gt_image = remove_impulse_noise(gt_image)
     if opt.margin > 0:
         image_crop = image[:, opt.margin:-opt.margin, opt.margin:-opt.margin]
         l1_image_crop = (refined_image if refined_image is not None else image)[
@@ -246,7 +283,7 @@ def appearance_losses(image, gt_image, image_mask, viewpoint_cam, opt,
         Ll1 = l1_loss(l1_image_crop, gt_image_crop)
     ssim_value = ssim(image_crop, gt_image_crop, mask=image_mask_crop)
     loss = ((1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim_value))
-    return loss, {"l1_loss": Ll1}
+    return loss, {"l1_loss": Ll1}, gt_image
 
 
 def depth_normal_losses(render_pkg, viewpoint_cam, opt):
@@ -347,27 +384,21 @@ def move_gaussians(gaussians, device):
 
 
 @torch.no_grad()
-def block_visibility(cameras, gaussians, pipe, background, batch_size):
-    if batch_size <= 0:
-        raise ValueError("visibility_batch_size must be positive")
-    if gaussians.get_xyz.device.type != "cpu":
-        raise ValueError("The global Gaussian model must be on CPU during block visibility selection")
-    visible = torch.zeros(gaussians.get_xyz.shape[0], dtype=torch.bool)
-    for start in range(0, visible.numel(), batch_size):
-        end = min(start + batch_size, visible.numel())
-        batch = GaussianModel(gaussians.max_sh_degree, gaussians.optimizer_type)
-        batch.active_sh_degree = gaussians.active_sh_degree
-        for name in GAUSSIAN_ATTRIBUTES:
-            setattr(batch, name, getattr(gaussians, name)[start:end].to(background.device))
-        batch_visible = torch.zeros(end - start, dtype=torch.bool, device=background.device)
+def block_visibility(cameras, gaussians, pipe, background):
+    move_gaussians(gaussians, background.device)
+    try:
+        visible = torch.zeros(
+            gaussians.get_xyz.shape[0], dtype=torch.bool, device=background.device,
+        )
         for camera in cameras:
-            batch_visible |= render(camera, batch, pipe, background, render_instance=False,
-                                    render_normals=False)["visibility_filter"]
-        visible[start:end] = batch_visible.cpu()
-        del batch, batch_visible
-    if not visible.any():
-        raise ValueError("No Gaussians are visible from the cameras in this block")
-    return visible
+            visible |= render(camera, gaussians, pipe, background, render_instance=False,
+                              render_normals=False)["visibility_filter"]
+
+        if not visible.any():
+            raise ValueError("No Gaussians are visible from the cameras in this block")
+        return visible.cpu()
+    finally:
+        move_gaussians(gaussians, "cpu")
 
 
 def extract_block_gaussians(gaussians, visible, opt, device):
@@ -391,6 +422,9 @@ def file_sha256(path):
 
 def block_run_signature(stage1_file, blocks, dataset, opt, pipe):
     optimization = vars(opt).copy()
+    for name in ("stage1_resolution", "stage2_resolution", "stage3_resolution"):
+        if optimization.get(name, 0) == 0:
+            optimization.pop(name, None)
     optimization.pop("merge_voxel_size", None)
     if optimization.get("num_render_views", 1) == 1:
         optimization.pop("num_render_views", None)
@@ -415,6 +449,20 @@ def block_run_signature(stage1_file, blocks, dataset, opt, pipe):
         }
 
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
+
+def share_depth_calibration(camera_sets):
+    cameras = camera_sets[0]
+    by_name = {camera.image_name: camera for camera in cameras}
+    if len(by_name) != len(cameras):
+        raise ValueError("Depth calibration requires unique camera names")
+    for views in camera_sets[1:]:
+        if len(views) != len(by_name) or {camera.image_name for camera in views} != set(by_name):
+            raise ValueError("Training cameras differ across stage resolutions")
+        for camera in views:
+            original = by_name[camera.image_name]
+            camera.gt_depth_scale = original.gt_depth_scale
+            camera.gt_depth_shift = original.gt_depth_shift
 
 
 def _light_refinement_checkpoint_state(light_refinement, camera_names):
@@ -449,6 +497,19 @@ def load_light_refinement_checkpoint(checkpoint, light_refinement, light_optimiz
     light_optimizer.load_state_dict(state["optimizer"])
 
 
+def save_block_ply(path, block):
+    ply_path = os.path.splitext(path)[0] + ".ply"
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(ply_path), suffix=".ply", delete=False) as file:
+            temporary = file.name
+        block.save_ply(temporary)
+        os.replace(temporary, ply_path)
+    finally:
+        if temporary is not None and os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def save_block(path, block, signature, cameras, gt_depth,
                light_refinement=None, light_optimizer=None, light_camera_names=None):
     if (light_refinement is None) != (light_optimizer is None):
@@ -471,6 +532,7 @@ def save_block(path, block, signature, cameras, gt_depth,
         )
         state["light_optimizer"] = light_optimizer.state_dict()
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    save_block_ply(path, block)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), suffix=".tmp", delete=False) as file:
@@ -741,12 +803,11 @@ def train_stage(scene, gaussians, cameras, dataset, opt, pipe, background, itera
                 refined_image = light_refinement(image, camera_index)
             image_mask = load_image_mask(camera, dataset).to(image.device) if opt.image_mask else None
             gt_image = camera.original_image.to(image.device)
-            render_pkg["gt_image"] = gt_image
-
-            view_loss, view_metrics = appearance_losses(
+            view_loss, view_metrics, gt_image = appearance_losses(
                 image, gt_image, image_mask, camera, opt,
                 refined_image=refined_image,
             )
+            render_pkg["gt_image"] = gt_image
 
             alpha = render_pkg["alpha"]
             alpha_loss = (1.0 - alpha).abs().mean()
@@ -888,10 +949,28 @@ def training(dataset, opt, pipe, saving_iterations,
     
     block_iterations = opt.block_iterations or opt.iterations
     gaussians = GaussianModel(dataset.sh_degree, opt.optimizer_type, opt)
-    scene = Scene(dataset, gaussians)
-
-    cameras = scene.getTrainCameras()
-    blocks = partition_viewpoints(cameras, opt.num_blocks, opt.block_overlap)
+    resolutions = [getattr(opt, f"stage{index}_resolution", 0) for index in (1, 2, 3)]
+    if any(value < -1 for value in resolutions):
+        raise ValueError("Stage resolutions must be 0 (inherit), -1 (automatic), or positive")
+    if any(resolutions):
+        resolutions = [value if value != 0 else dataset.resolution for value in resolutions]
+        scene = Scene(dataset, gaussians, camera_resolutions=resolutions)
+        stage1_cameras, stage2_cameras, stage3_cameras = [
+            scene.getTrainCameras(resolution) for resolution in resolutions
+        ]
+        if opt.gt_depth:
+            share_depth_calibration([stage1_cameras, stage2_cameras, stage3_cameras])
+        elif any(
+            sorted(camera.image_name for camera in views)
+            != sorted(camera.image_name for camera in stage1_cameras)
+            for views in (stage2_cameras, stage3_cameras)
+        ):
+            raise ValueError("Training cameras differ across stage resolutions")
+    else:
+        scene = Scene(dataset, gaussians)
+        stage1_cameras = stage2_cameras = stage3_cameras = scene.getTrainCameras()
+    cameras = stage1_cameras
+    blocks = partition_viewpoints(stage2_cameras, opt.num_blocks, opt.block_overlap)
 
     gaussians.training_setup(opt)
 
@@ -1027,11 +1106,17 @@ def training(dataset, opt, pipe, saving_iterations,
     for index, block_cameras in enumerate(blocks):
         block_path = block_paths[index]
         if os.path.isfile(block_path):
-            load_block(block_path, signature, block_cameras, opt.gt_depth)
+            saved_block = load_block(block_path, signature, block_cameras, opt.gt_depth)
+            if not os.path.isfile(os.path.splitext(block_path)[0] + ".ply"):
+                ply_block = GaussianModel(dataset.sh_degree, opt.optimizer_type, opt)
+                for name in GAUSSIAN_ATTRIBUTES:
+                    setattr(ply_block, name, saved_block["gaussians"][name])
+                save_block_ply(block_path, ply_block)
             print(f"Skipping completed stage 2 block {index + 1}/{len(blocks)}: {block_path}")
             step += block_iterations
             continue
-        visible = block_visibility(block_cameras, gaussians, pipe, background, opt.visibility_batch_size)
+        
+        visible = block_visibility(block_cameras, gaussians, pipe, background)
         block = extract_block_gaussians(gaussians, visible, opt, background.device)
         if opt.gt_depth:
             _, depth_optimizer = depth_calibration_setup(
@@ -1069,10 +1154,10 @@ def training(dataset, opt, pipe, saving_iterations,
     reset_stage3_opacity(gaussians)
     if opt.gt_depth:
         depth_cameras, depth_optimizer = depth_calibration_setup(
-            cameras, dataset, opt, None, lr_scale=0.1,
+            stage3_cameras, dataset, opt, None, lr_scale=0.1,
         )
 
-    train_stage(scene, gaussians, cameras, dataset, opt, pipe, background, opt.finetune_iterations,
+    train_stage(scene, gaussians, stage3_cameras, dataset, opt, pipe, background, opt.finetune_iterations,
                 "stage3", level, depth_optimizer, tb_writer, test_every, step, debug_from,
                 light_refinement=light_refinement, light_optimizer=light_optimizer,
                 light_camera_indices=light_camera_indices, light_camera_names=camera_names)

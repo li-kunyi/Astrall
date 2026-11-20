@@ -14,6 +14,48 @@ from model.light_refinement import LightRefinement
 
 
 class AbsDensificationTests(unittest.TestCase):
+    def test_block_visibility_moves_gaussians_to_render_device_and_back(self):
+        class FakeGaussians:
+            def __init__(self):
+                self._xyz = torch.nn.Parameter(torch.zeros(3, 3))
+                for name in train_abs.GAUSSIAN_ATTRIBUTES:
+                    if name != "_xyz":
+                        setattr(self, name, torch.nn.Parameter(torch.zeros(3, 1)))
+                self.optimizer = None
+                self.ins_optimizer = None
+                for name in train_abs.GAUSSIAN_STATS:
+                    setattr(self, name, torch.empty(0))
+
+            @property
+            def get_xyz(self):
+                return self._xyz
+
+        cameras = [object(), object()]
+        gaussians = FakeGaussians()
+        moves = []
+        current_device = [None]
+
+        def fake_move(model, device):
+            moves.append(device)
+            current_device[0] = device
+
+        def fake_render(camera, model, pipe, background, **kwargs):
+            self.assertEqual(current_device[0], background.device)
+            return {"visibility_filter": torch.tensor(
+                [camera is cameras[0], camera is cameras[1], False],
+                device=background.device,
+            )}
+
+        with patch.object(train_abs, "move_gaussians", side_effect=fake_move), \
+                patch.object(train_abs, "render", side_effect=fake_render):
+            visible = train_abs.block_visibility(
+                cameras, gaussians, None, torch.zeros(3),
+            )
+
+        self.assertEqual(moves, [torch.device("cpu"), "cpu"])
+        self.assertEqual(visible.tolist(), [True, True, False])
+        self.assertEqual(current_device[0], "cpu")
+
     def test_texture_scores_suppress_noise_and_retain_structured_detail(self):
         x = torch.arange(128, dtype=torch.float32)
         texture = (0.5 + 0.16 * torch.sin(2 * torch.pi * x / 16)).repeat(128, 1)
@@ -112,7 +154,7 @@ class AbsDensificationTests(unittest.TestCase):
                 patch.object(train_abs, "ssim", return_value=torch.tensor(0.6)), \
                 patch.object(train_abs, "depth_to_normal", return_value=(torch.ones(4, 4, 3), None)), \
                 patch.object(train_abs, "normal_consistency_loss", return_value=torch.tensor(0.4)):
-            appearance, metrics = train_abs.appearance_losses(
+            appearance, metrics, _ = train_abs.appearance_losses(
                 image, target, None, camera, opt, texture_weight=0.1,
             )
             normal, _ = train_abs.depth_normal_losses(package, camera, opt)
@@ -140,7 +182,7 @@ class AbsDensificationTests(unittest.TestCase):
                 patch.object(train_abs, "render", return_value=package), \
                 patch.object(train_abs, "appearance_losses",
                              side_effect=lambda image, *args, **kwargs: (
-                                 image.mean() * kwargs["texture_weight"], {}
+                                 image.mean() * kwargs["texture_weight"], {}, args[0]
                              )), \
                 patch.object(train_abs, "depth_normal_losses",
                              side_effect=lambda *args: (weight * 2, {})) as normal, \
@@ -174,7 +216,7 @@ class AbsDensificationTests(unittest.TestCase):
                     [[block_id, index] for index in range(len(xyz))], dtype=torch.float32,
                 )
                 block = SimpleNamespace(
-                    active_sh_degree=0, spatial_lr_scale=1.0,
+                    active_sh_degree=0, spatial_lr_scale=1.0, save_ply=Mock(),
                     **{name: torch.nn.Parameter(xyz if name == "_xyz" else labels.clone())
                        for name in train_abs.GAUSSIAN_ATTRIBUTES},
                 )
@@ -285,7 +327,7 @@ class AbsDensificationTests(unittest.TestCase):
                              side_effect=lambda *args, **kwargs: {"render": weight.expand(3, 2, 2)}), \
                 patch.object(train_abs, "appearance_losses",
                              side_effect=lambda image, *args, **kwargs: (
-                                 kwargs["refined_image"].mean(), {}
+                                 kwargs["refined_image"].mean(), {}, args[0]
                              )), \
                 patch.object(train_abs, "tqdm", return_value=Mock()):
             train_abs.train_stage(
@@ -323,7 +365,7 @@ class AbsDensificationTests(unittest.TestCase):
         with patch.object(train_abs, "render",
                           side_effect=lambda *args, **kwargs: {"render": weight.expand(3, 2, 2)}), \
                 patch.object(train_abs, "appearance_losses",
-                             side_effect=lambda image, *args, **kwargs: (image.mean(), {})), \
+                             side_effect=lambda image, *args, **kwargs: (image.mean(), {}, args[0])), \
                 patch.object(train_abs, "load_gt_depth", return_value=torch.ones(1, 2, 2)), \
                 patch.object(train_abs, "gt_depth_losses",
                              side_effect=lambda camera, *args, **kwargs: (
@@ -382,7 +424,7 @@ class AbsDensificationTests(unittest.TestCase):
                 patch.object(train_abs, "sync_densification_parameters"), \
                 patch.object(train_abs, "render", side_effect=fake_render), \
                 patch.object(train_abs, "appearance_losses",
-                             side_effect=lambda image, *args, **kwargs: (image.mean(), {})), \
+                             side_effect=lambda image, *args, **kwargs: (image.mean(), {}, args[0])), \
                 patch.object(train_abs, "tqdm", return_value=Mock()):
             gaussians.get_xyz = torch.ones(1, 3)
             train_abs.train_stage(
@@ -540,7 +582,7 @@ class AbsDensificationTests(unittest.TestCase):
 
         with patch.object(train_abs, "render", side_effect=fake_render), \
                 patch.object(train_abs, "appearance_losses",
-                             side_effect=lambda image, *args, **kwargs: (image.mean(), {})), \
+                             side_effect=lambda image, *args, **kwargs: (image.mean(), {}, args[0])), \
                 patch.object(train_abs, "load_gt_depth", return_value=torch.ones(1, 4, 4)) as load_depth, \
                 patch.object(train_abs, "gt_depth_losses",
                              return_value=(torch.tensor(0.0, requires_grad=True), {})) as depth_losses, \
@@ -608,7 +650,7 @@ class AbsDensificationTests(unittest.TestCase):
 
         def capture_appearance(*args, **kwargs):
             self.assertEqual(len(args), 5)
-            return kwargs["refined_image"].mean(), {}
+            return kwargs["refined_image"].mean(), {}, args[1]
 
         with patch.object(train_abs, "render", return_value={"render": rendered}), \
                 patch.object(train_abs, "appearance_losses", side_effect=capture_appearance), \
@@ -652,7 +694,7 @@ class AbsDensificationTests(unittest.TestCase):
             scene = SimpleNamespace(model_path=output, save=Mock())
             def capture_appearance(*args, **kwargs):
                 self.assertEqual(len(args), 5)
-                return kwargs["refined_image"].mean(), {}
+                return kwargs["refined_image"].mean(), {}, args[1]
 
             with patch.object(train_abs, "render", return_value={"render": rendered}), \
                     patch.object(train_abs, "appearance_losses", side_effect=capture_appearance), \
@@ -681,7 +723,7 @@ class AbsDensificationTests(unittest.TestCase):
 
     def test_block_checkpoint_round_trips_light_refinement_state(self):
         block = SimpleNamespace(
-            active_sh_degree=0, spatial_lr_scale=1.0,
+            active_sh_degree=0, spatial_lr_scale=1.0, save_ply=Mock(),
             **{name: torch.nn.Parameter(torch.zeros(1)) for name in train_abs.GAUSSIAN_ATTRIBUTES},
         )
         light_refinement = LightRefinement(2)

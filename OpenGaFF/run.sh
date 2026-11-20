@@ -2,11 +2,10 @@ CUDA_VISIBLE_DEVICES=0 \
 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 \
 python train_abs.py \
     -s /root/autodl-fs/MT20261102-152123_origin_joint_20M_COLMAP \
-    -m output/MT20261102-152123_block_1119 \
+    -m output/MT20261102-152123_block_1119_1 \
     --encoder clip \
-    --ckpt_path output/MT20261102-152123_block_1119/ckpt10000 \
-    --downsample_factor 2 \
-    --resolution 2
+    --ckpt_path output/MT20261102-152123_block_1119_1/ckpt10000 \
+    --downsample_factor 2
 
 # render
 # CUDA_VISIBLE_DEVICES=1 \

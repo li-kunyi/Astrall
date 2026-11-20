@@ -85,9 +85,12 @@ class PipelineParams(ParamGroup):
 class OptimizationParams(ParamGroup):
     def __init__(self, parser):
         self.iterations = 10_000
-        self.num_blocks = 8
+        self.stage1_resolution = 8
+        self.stage2_resolution = 1
+        self.stage3_resolution = 1
+        self.num_blocks = 32
         self.block_overlap = 0
-        self.block_iterations = 30_000  # each block training
+        self.block_iterations = 3_000  # each block training
         self.finetune_iterations = 15_000
         self.visibility_batch_size = 100_000
         self.num_render_views = 1
@@ -106,6 +109,7 @@ class OptimizationParams(ParamGroup):
 
         self.percent_dense = 0.001
         self.lambda_dssim = 0.2
+        self.denoise_gt_image = False
         self.lambda_wavelet_detail = 0.
         self.wavelet_noise_multiplier = 3.0
         self.wavelet_noise_floor = 0.01

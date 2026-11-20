@@ -556,6 +556,11 @@ def train_stage(scene, gaussians, cameras, dataset, opt, pipe, background, itera
 
 def training(dataset, opt, pipe, saving_iterations,
              level='l', checkpoint=None, debug_from=None, tb_writer=None, test_every=1000):
+    for name in ("stage1_resolution", "stage2_resolution", "stage3_resolution"):
+        if getattr(opt, name, 0) != 0:
+            raise ValueError(f"--{name} is supported by train_abs.py, not train_block.py")
+    if not getattr(opt, "denoise_gt_image", True):
+        raise ValueError("--denoise_gt_image is supported by train_abs.py, not train_block.py")
     for name, default in (("lambda_wavelet_detail", 0.05), ("wavelet_noise_multiplier", 3.0),
                           ("wavelet_noise_floor", 0.01)):
         if getattr(opt, name, default) != default:

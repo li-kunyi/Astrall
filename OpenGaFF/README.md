@@ -110,7 +110,44 @@ output/
 
 
 ## Usage
+### Multi-resolution training
+
+`train_multi_res.py` uses `arguments/args_multi_res.py` and trains a single
+view per iteration at downsampling factors 8, 4, 2 and 1, in that order:
+
+```bash
+python train_multi_res.py -s <dataset> -m <output> --iterations 10000
+```
+
+Each resolution runs `--iterations` steps. The Gaussian, light-refinement and
+depth-calibration parameters and optimizer states carry over; iteration counts,
+learning-rate schedules and densification statistics restart at each resolution.
+Densification is disabled at 1/8 resolution. At 1/4, 1/2 and full resolution,
+it follows `--densify`, `--densify_from_iter` and `--densify_until_iter`.
+Checkpoints, including the final checkpoint of each resolution,
+are stored under `<output>/resolution_<factor>/ckpt<iteration>/`. Use
+`--ckpt_path <checkpoint-directory>` to resume within a resolution and then
+continue through the remaining resolutions.
+
 ### Three-stage viewpoint-block training
+
+`train_abs.py` and `train_multi_res.py` denoise ground-truth images for the
+L1 and SSIM appearance losses by default using two passes of a 49x49 bilateral filter for
+continuous high-ISO noise (spatial sigma 12 pixels, RGB range sigma 0.15
+for images in [0, 1]). It is not designed to remove isolated impulse noise.
+Denoising uses the full image regardless of the loss mask, and the denoised
+image is also used for training visualization. The larger filter is computationally
+expensive and may strongly smooth texture and low-contrast edges, or leave strong noise; it cannot guarantee preservation
+of isolated one-pixel details. Pass
+`--denoise_gt_image False` to disable it. `train_block.py` uses a separate
+appearance loss and does not support this option.
+
+For `train_abs.py`, `--stage1_resolution`, `--stage2_resolution` and
+`--stage3_resolution` configure the training image resolution independently.
+Each uses the same convention as `--resolution`: 1, 2, 4 and 8 are downsampling
+factors, -1 selects automatic sizing, and other positive values specify image
+width. The default 0 inherits `--resolution`. Depth calibration is shared across
+the different-resolution copies of each training camera.
 
 `train_block.py` uses the independent defaults in `arguments/args_block.py`:
 
@@ -211,8 +248,11 @@ resumed with `--ckpt_path <output>/ckpt<iteration>`; only stage 1 checkpoints
 without instance features are accepted. Completed stage 2 blocks are saved
 atomically under `<output>/stage2_blocks/block_0001.pth`, etc. Restart the
 same command with the same output directory and settings to load the final
-stage 1 checkpoint automatically and skip completed blocks. Changing the
-stage 1 checkpoint, cameras, or run settings requires a new output directory
+stage 1 checkpoint automatically and skip completed blocks.
+Each block also has a viewer-compatible Gaussian PLY next to its checkpoint,
+such as `<output>/stage2_blocks/block_0001.ply`. Missing block PLY files are
+regenerated from completed checkpoints when training resumes.
+Changing the stage 1 checkpoint, cameras, or run settings requires a new output directory
 or removal of the old `stage2_blocks/` directory. With GT depth and overlapping views,
 completed blocks must form a prefix, since later blocks depend on earlier
 depth calibration. An interrupted block is trained again from its beginning;

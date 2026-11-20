@@ -94,7 +94,7 @@ class WaveletDetailTests(unittest.TestCase):
                             "render": parameter.expand(3, 8, 8),
                         }), \
                         patch.object(train_abs, "appearance_losses",
-                                     side_effect=lambda image, *a, **k: (image.sum() * 0, {})), \
+                                     side_effect=lambda image, *a, **k: (image.sum() * 0, {}, a[0])), \
                         patch.object(train_abs, "masked_wavelet_detail_loss",
                                      side_effect=lambda image, *a, **k: image.mean()) as detail, \
                         patch.object(train_abs, "tqdm", return_value=Mock()):
