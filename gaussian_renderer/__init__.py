@@ -1,0 +1,179 @@
+#
+# Copyright (C) 2023, Inria
+# GRAPHDECO research group, https://team.inria.fr/graphdeco
+# All rights reserved.
+#
+# This software is free for non-commercial, research and evaluation use 
+# under the terms of the LICENSE.md file.
+#
+# For inquiries contact  george.drettakis@inria.fr
+#
+
+import torch
+import math
+import inspect
+# from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
+from scene.gaussian_model import GaussianModel
+from utils.sh_utils import eval_sh
+from gsplat import rasterization, rasterization_2dgs
+
+
+def _supports_normal_rendering(rasterization_fn=None):
+    if rasterization_fn is None:
+        rasterization_fn = rasterization
+    try:
+        parameters = inspect.signature(rasterization_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return {"with_eval3d", "return_normals"}.issubset(parameters)
+
+
+def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, scaling_modifier = 1.0, 
+           override_color = None, render_rgb = True, render_instance = False, render_mode="RGB+ED", mask=None,
+           render_normals=True, absgrad=False):
+    """
+    Render the scene. 
+    
+    Background tensor (bg_color) must be on GPU!
+    """
+ 
+    # Set up rasterization configuration
+    tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
+    tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
+    
+    focal_length_x = viewpoint_camera.image_width / (2 * tanfovx)
+    focal_length_y = viewpoint_camera.image_height / (2 * tanfovy)
+    
+    K = torch.tensor(
+        [
+            [focal_length_x, 0, viewpoint_camera.image_width / 2.0],
+            [0, focal_length_y, viewpoint_camera.image_height / 2.0],
+            [0, 0, 1],
+        ],
+        device="cuda",
+    )
+
+    means3D = pc.get_xyz
+    opacity = pc.get_opacity
+    scales = pc.get_scaling * scaling_modifier
+    rotations = pc.get_rotation
+
+    if override_color is not None:
+        colors = override_color # [N, 3]
+        sh_degree = None
+    else:
+        colors = pc.get_features # [N, K, 3]
+        sh_degree = pc.active_sh_degree
+
+    viewmat = viewpoint_camera.world_view_transform.transpose(0, 1) # [4, 4]
+
+    # Rasterize visible Gaussians to image, obtain their radii (on screen). 
+    rendered_image = None
+    depth = None
+    normals = None
+    radii = None
+    if render_rgb:
+        if mask is not None:
+            means3D = means3D[mask]
+            rotations = rotations[mask]
+            scales = scales[mask]
+            opacity = opacity[mask]
+            colors = colors[mask]
+
+        render_colors, render_alphas, info = rasterization(
+                means=means3D,  # [N, 3]
+                quats=rotations,  # [N, 4]
+                scales=scales,  # [N, 3]
+                opacities=opacity.squeeze(-1),  # [N,]
+                colors=colors,
+                viewmats=viewmat[None],  # [1, 4, 4]
+                Ks=K[None],  # [1, 3, 3]
+                backgrounds=bg_color[None],
+                width=int(viewpoint_camera.image_width),
+                height=int(viewpoint_camera.image_height),
+                packed=False,
+                absgrad=absgrad,
+                sh_degree=sh_degree,
+                render_mode = render_mode,
+                rasterize_mode="antialiased",
+            )
+
+        rendered_image = render_colors[0, :, :, 0:3].permute(2, 0, 1)
+        depth = render_colors[:, :, :, 3]
+
+        if render_normals and _supports_normal_rendering():
+            _, _, normal_info = rasterization(
+                        means=means3D,
+                        quats=rotations,
+                        scales=scales,
+                        opacities=opacity.squeeze(-1),
+                        colors=colors,
+                        viewmats=viewmat[None],
+                        Ks=K[None],
+                        backgrounds=bg_color[None],
+                        width=int(viewpoint_camera.image_width),
+                        height=int(viewpoint_camera.image_height),
+                        packed=False,
+                        sh_degree=sh_degree,
+                        render_mode=render_mode,
+                        with_eval3d=True,
+                        return_normals=True
+                        )
+            normals = normal_info["normals"]
+        else:
+            normals = None
+
+        try:
+            info["means2d"].retain_grad() # [1, N, 2]
+        except:
+            pass
+
+    render_ins_feature = None
+    if render_instance:
+        ins_means3D = means3D.detach()
+        
+        ins_opacity = pc.get_opacity.detach() if pc._ins_opacity is None else pc.get_ins_opacity
+        ins_scales = pc.get_scaling.detach() * scaling_modifier if pc._ins_scaling is None else pc.get_ins_scaling * scaling_modifier
+        ins_rotations = pc.get_rotation.detach() if pc._ins_rotation is None else pc.get_ins_rotation
+        
+        ins_features = pc.get_ins_feature(mask)
+
+        if mask is not None:
+            ins_means3D = ins_means3D[mask]
+            ins_rotations = ins_rotations[mask]
+            ins_scales = ins_scales[mask]
+            ins_opacity = ins_opacity[mask]
+            if ins_features.shape[0] != ins_means3D.shape[0]: # if ins_features is not already masked
+                ins_features = ins_features[mask]
+        
+        renders, render_alphas, info = rasterization(
+            means=ins_means3D,  # [N, 3]
+            quats=ins_rotations,  # [N, 4]
+            scales=ins_scales,  # [N, 3]
+            opacities=ins_opacity.squeeze(-1),  # [N,]
+            colors=ins_features[None], # [N, D]
+            viewmats=viewmat[None],  # [1, 4, 4]
+            Ks=K[None],  # [1, 3, 3]
+            width=int(viewpoint_camera.image_width),
+            height=int(viewpoint_camera.image_height),
+            packed=False,
+            sh_degree=None,
+        )
+
+        render_ins_feature = renders[0, :, :, :].permute(2, 0, 1)
+        # render_ins_feature = torch.nn.functional.normalize(render_ins_feature, dim=0)
+
+    radii = info["radii"].squeeze(0).max(dim=-1).values # [N,]
+    out = {
+        "render": rendered_image,
+        "depth": depth,
+        "viewspace_points": info["means2d"],
+        "visibility_filter" : radii > 0,
+        "radii": radii,
+        "info": info,
+        "render_ins_feature": render_ins_feature,
+        "alpha": render_alphas.squeeze(0).squeeze(-1),
+        "normals": normals,
+        }
+    
+    return out
