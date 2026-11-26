@@ -85,10 +85,10 @@ class PipelineParams(ParamGroup):
 class OptimizationParams(ParamGroup):
     def __init__(self, parser):
         self.iterations = 10_000
-        self.stage1_resolution = 8
+        self.stage1_resolution = 4
         self.stage2_resolution = 1
         self.stage3_resolution = 1
-        self.num_blocks = 32
+        self.num_blocks = 16
         self.block_strategy = "opacity"  # or "divide"
         self.block_overlap = 0
         self.block_iterations = 30_000  # each block training

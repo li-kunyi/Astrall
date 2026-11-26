@@ -6,7 +6,7 @@ import torch
 
 
 def should_optimize_pose(stage, iteration):
-    return stage == "stage2" or (stage == "stage1" and iteration > 2000)
+    return (stage == "stage2" and iteration > 2000) or (stage == "stage1" and iteration > 2000)
 
 
 def apply_pose_delta(world_to_camera, rotation, translation):
