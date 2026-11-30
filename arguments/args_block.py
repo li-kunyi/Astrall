@@ -88,10 +88,10 @@ class OptimizationParams(ParamGroup):
         self.stage1_resolution = 4
         self.stage2_resolution = 1
         self.stage3_resolution = 1
-        self.num_blocks = 16
+        self.num_blocks = 1
         self.block_strategy = "opacity"  # or "divide"
         self.block_overlap = 0
-        self.block_iterations = 30_000  # each block training
+        self.block_iterations = 60_000  # each block training
         self.finetune_iterations = 45_000
         self.visibility_batch_size = 100_000
         self.merge_voxel_size = 0.1
@@ -103,8 +103,8 @@ class OptimizationParams(ParamGroup):
         self.opacity_lr = 0.05
         self.scaling_lr = 0.005
         self.rotation_lr = 0.001
-        self.cam_rotation_lr = 0.0005
-        self.cam_translation_lr = 0.001
+        self.cam_rotation_lr = 0.001
+        self.cam_translation_lr = 0.005
 
         self.ins_feature_lr = 0.005
         self.mlp_lr = 0.001
@@ -120,9 +120,9 @@ class OptimizationParams(ParamGroup):
         
         self.depth_normal_from_iter = 2000  # each block training
         self.densification_interval = 100  # each block training
-        self.opacity_reset_interval = 30_000  # each block training
+        self.opacity_reset_interval = 60_000  # each block training
         self.densify_from_iter = 3000  # each block training
-        self.densify_until_iter = 30_000  # each block training
+        self.densify_until_iter = 60_000  # each block training
         self.finetune_densify_from_iter = 15_000
         self.finetune_densify_until_iter = 30_000
         self.densify_grad_threshold = 0.0008  # 0.0002 if abs_grad = False
