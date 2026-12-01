@@ -33,11 +33,22 @@ To use MobileCLIP2-B instead, append these options to the launch command:
 Replace example checkpoint paths with the paths on your machine.
 
 By default the app looks for `mlp.pth` beside `gaussians.pth` and uses a white
-background. Model settings come exclusively from `ModelParams` and
-`OptimizationParams` in `arguments/__init__.py` and cannot be overridden on
-the command line. Ensure these settings match the checkpoint's training
-configuration. The slot count is read automatically from `vl_slots` in
-`attn_module.pth`. Use `--mlp-checkpoint` to provide another MLP directory.
+background. For new checkpoints, model settings are read from
+`viewer_config.json` alongside `attn_module.pth`; older checkpoints use the
+defaults in `arguments/__init__.py`. The SH degree and slot count are read from
+the checkpoints. Use `--mlp-checkpoint` to provide another MLP directory.
+
+For a Chorus feed-forward checkpoint containing Gaussian parameters and SigLIP2
+features, use:
+
+```bash
+python -m vis.interactive_feature_viewer.app --mode feed-forward \
+  --gaussian-checkpoint output/scene/semantic/gaussians_siglip.pth
+```
+
+Feed-forward queries use `google/siglip2-so400m-patch16-512`. Supply
+`--siglip-model /path/to/local/model` to use a local copy of those weights.
+Per-scene mode uses CLIP or MobileCLIP. Only load trusted checkpoints.
 
 ## Controls
 
@@ -54,8 +65,8 @@ configuration. The slot count is read automatically from `vl_slots` in
 - Render mode: switch between RGB, PCA-colored language features, depth,
   normals, and query relevance. Normal mode uses gsplat-rendered normals when
   supported by the installed version, and otherwise derives normals from depth.
-- Similarity is computed between the selected encoder's text embedding and each Gaussian's Attention
-  language feature. Selected Gaussians are shown by blending their original RGB
+- Similarity is computed between the selected encoder's text embedding and each Gaussian's language
+  feature (Attention in per-scene mode, Chorus in feed-forward mode). Selected Gaussians are shown by blending their original RGB
   colors with red; unselected Gaussians retain their original colors at 70%
   brightness.
 - Adjust **Match threshold** to change the selection. **Show selected Gaussians only**

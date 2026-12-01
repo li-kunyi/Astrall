@@ -110,6 +110,63 @@ output/
 
 
 ## Usage
+### End-to-end training pipeline
+
+Run the pipeline from the project environment with a new or empty output
+directory:
+
+```bash
+python scripts/train_pipeline.py \
+  --dataset /path/to/dataset --output /path/to/new-output \
+  --sam-checkpoint ckpt/sam_vit_h_4b8939.pth \
+  --start-frame 0 --kf-every 10
+```
+
+It trains the three 3DGS stages, preprocesses the selected frames, trains the
+instance and language stages consecutively, and launches the interactive viewer.
+Use `--stream` for streaming preprocessing or `--no-viewer` on a headless
+machine. `--help` lists stage iteration counts and repeated `--appearance-arg`
+and `--semantic-arg` options for additional training parameters. Preprocessing
+writes to the dataset's `preprocess` directory and reuses existing segmentation
+files; semantic training uses only cameras with complete preprocessed features.
+PCA compression requires at least 16 extracted segments with the default
+instance feature dimension.
+
+The final 3DGS files are `appearance/l/ckpt<finetune-iterations>/gaussians.pth`
+and `point_cloud.ply`. The per-scene viewer loads the instance checkpoint in
+`semantic/l/ckpt<instance-iterations>` and the attention checkpoint in
+`semantic/l/ckpt_attn<semantic-iterations>`. CLIP weights must be available to
+the preprocessor and viewer.
+Only load checkpoints from trusted sources; PyTorch checkpoint loading can
+execute code.
+
+For feed-forward semantics, use a separate Python environment compatible with
+`thirdparty/Chorus` and its checkpoint:
+
+```bash
+python scripts/train_pipeline.py \
+  --dataset /path/to/dataset --output /path/to/new-output \
+  --mode feed-forward --chorus-python /path/to/chorus-env/bin/python \
+  --chorus-checkpoint /path/to/chorus-checkpoint.pth
+```
+
+This branch skips SAM and per-scene semantic training. It runs Chorus
+`run_block.py` with filtering disabled, then saves
+`semantic/gaussians_siglip.pth`. The input is the final 3DGS PLY when available;
+otherwise `gaussians.pth` is converted to a temporary PLY. The output follows
+the `train_abs.py` checkpoint layout `(model_params, iteration)` with a
+17th model parameter containing the `(N, 1152)` SigLIP2 features in Gaussian
+order. PLY inputs do not contain training state or an iteration; those fields
+are `None`, and the SH degree is inferred from the PLY. Missing or filtered
+features cause an error rather than a partial checkpoint.
+
+The viewer uses `google/siglip2-so400m-patch16-512` for feed-forward text
+queries. Its weights must be available locally or downloaded by Transformers;
+`--siglip-model` can point to the same model in a local directory. Run
+`python scripts/feed_forward.py --help` to apply Chorus to an existing PLY,
+PTH, or checkpoint directory. Chorus inference and SigLIP viewing require
+their respective model weights and compatible environments.
+
 ### Multi-resolution training
 
 `train_multi_res.py` uses `arguments/args_multi_res.py` and trains a single
@@ -339,8 +396,20 @@ python preprocessor/run.py --dataset_path /path/to/dataset --segmentation_method
 
 To segment and encode each image before moving on to the next one, use the streaming entry point with the same options:
 ```bash
-python preprocessor/run_streaming.py --dataset_path /path/to/dataset --segmentation_method fastsam --fastsam_ckpt_path thirdparty/FastSAM/weights/FastSAM.pt --encoder dinov3 --empty_bg
+python preprocessor/run_stream.py --dataset_path /path/to/dataset --segmentation_method fastsam --sam_ckpt_path thirdparty/FastSAM/weights/FastSAM.pt --encoder dinov3 --empty_bg
 ```
+
+Both entry points also accept `--encoder siglip` to encode SAM segments with
+`google/siglip2-so400m-patch16-512`. The 1152-dimensional embeddings and
+segmentation maps are saved under `preprocess/features/l/siglip/`. This
+requires the Transformers dependency and the model weights; the existing
+per-scene semantic trainer currently expects 512-dimensional CLIP features.
+
+Both entry points accept `--start-frame` and `--end-frame` as zero-based,
+inclusive indices into the sorted image list (defaults: first and last frame).
+Use `--kf-every K` to process every Kth frame starting at `--start-frame`;
+K must be positive and defaults to 1. For example, `--start-frame 1
+--end-frame 6 --kf-every 2` selects frames 1, 3, and 5.
 
 For a selected frame range, existing `preprocess/SAM/<frame>.npy` results are
 reused instead of rerunning SAM or FastSAM. Feature extraction still runs for

@@ -10,6 +10,7 @@
 #
 
 from argparse import ArgumentParser, ArgumentTypeError, Namespace
+from .args_block import _parse_bool
 import sys
 import os
 
@@ -36,7 +37,7 @@ class ParamGroup:
             if key.startswith("_"):
                 shorthand = True
                 key = key[1:]
-            t = type(value)
+            t = _parse_bool if isinstance(value, bool) else type(value)
             value = value if not fill_none else None 
             if shorthand:
                 group.add_argument("--" + key, ("-" + key[0:1]), default=value, type=t)

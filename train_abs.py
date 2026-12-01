@@ -778,7 +778,7 @@ def save_block(path, block, signature, cameras, gt_depth,
         "merge_format": "spatial_region_v1",
         "region": region,
         "active_sh_degree": block.active_sh_degree,
-        "spatial_lr_scale": block.spatial_lr_scale,
+        "spatial_lr_scale": float(block.spatial_lr_scale),
         "gaussians": {name: getattr(block, name).detach().cpu() for name in GAUSSIAN_ATTRIBUTES},
         "depth_calibration": ([(camera.gt_depth_scale.detach().cpu().clone(),
                                 camera.gt_depth_shift.detach().cpu().clone())
@@ -805,7 +805,7 @@ def save_block(path, block, signature, cameras, gt_depth,
 
 
 def load_block(path, signature, cameras, gt_depth, restore_depth=True):
-    state = torch.load(path, map_location="cpu")
+    state = torch.load(path, map_location="cpu", weights_only=False)
     if state["signature"] != signature:
         raise ValueError(f"Stage 2 block checkpoint does not match the current run: {path}")
     if state.get("merge_format") != "spatial_region_v1" or state.get("region") is None:
@@ -958,13 +958,6 @@ def prune_stage3_gaussians(gaussians):
     sync_densification_parameters(gaussians, params)
 
 
-def validate_wavelet_detail_options(opt):
-    for name in ("lambda_wavelet_detail", "wavelet_noise_multiplier", "wavelet_noise_floor"):
-        value = getattr(opt, name)
-        if not math.isfinite(value) or value < 0:
-            raise ValueError(f"{name} must be finite and non-negative")
-
-
 def train_stage(scene, gaussians, cameras, dataset, opt, pipe, background, iterations,
                 stage, level, depth_optimizer, tb_writer, test_every, step_offset, debug_from,
                 first_iter=0, saving_iterations=(), block_index=None,
@@ -974,9 +967,6 @@ def train_stage(scene, gaussians, cameras, dataset, opt, pipe, background, itera
     if stage == "stage2" and block_index is None:
         raise ValueError("A block index is required for stage2")
     
-    if stage in ("stage2", "stage3"):
-        validate_wavelet_detail_options(opt)
-
     if stage == "stage2":
         _set_stage2_learning_rates(gaussians, opt)
     use_light_refinement = (
@@ -1159,32 +1149,24 @@ def train_stage(scene, gaussians, cameras, dataset, opt, pipe, background, itera
 
 def training(dataset, opt, pipe, saving_iterations,
              level='l', checkpoint=None, debug_from=None, tb_writer=None, test_every=1000):
-    validate_wavelet_detail_options(opt)
+
+    if not hasattr(opt, "ins_feature_dim"):
+        opt.ins_feature_dim = 0
     block_strategy = getattr(opt, "block_strategy", "divide")
     if block_strategy not in ("divide", "opacity"):
         raise ValueError("block_strategy must be 'divide' or 'opacity'")
-    if block_strategy == "opacity" and (
-        opt.finetune_densify_from_iter < 0
-        or opt.finetune_densify_until_iter <= opt.finetune_densify_from_iter
-    ):
-        raise ValueError("finetune densification requires 0 <= from_iter < until_iter")
+    
     depth_tolerance = getattr(
         opt, "visibility_depth_tolerance", DEFAULT_VISIBILITY_DEPTH_TOLERANCE,
     )
-    if not math.isfinite(depth_tolerance) or depth_tolerance < 0:
-        raise ValueError("visibility_depth_tolerance must be finite and non-negative")
-    if opt.block_overlap:
-        raise ValueError("block_overlap is incompatible with non-overlapping spatial regions")
     
-    if (opt.iterations <= 0 or opt.num_blocks <= 0 or opt.block_iterations < 0
-            or opt.finetune_iterations <= 0 or opt.visibility_batch_size <= 0):
-        raise ValueError("Training iterations, num_blocks and visibility_batch_size must be positive; block_iterations may be 0")
-    
-    block_iterations = opt.block_iterations or opt.iterations
+    block_iterations = opt.block_iterations
+
+    # Setup Gaussian model
     gaussians = GaussianModel(dataset.sh_degree, opt.optimizer_type, opt)
+
+    # Setup Scene
     resolutions = [getattr(opt, f"stage{index}_resolution", 0) for index in (1, 2, 3)]
-    if any(value < -1 for value in resolutions):
-        raise ValueError("Stage resolutions must be 0 (inherit), -1 (automatic), or positive")
     if any(resolutions):
         resolutions = [value if value != 0 else dataset.resolution for value in resolutions]
         scene = Scene(dataset, gaussians, camera_resolutions=resolutions)
@@ -1202,6 +1184,7 @@ def training(dataset, opt, pipe, saving_iterations,
     else:
         scene = Scene(dataset, gaussians)
         stage1_cameras = stage2_cameras = stage3_cameras = scene.getTrainCameras()
+
     cameras = stage1_cameras
     gaussians.training_setup(opt)
 
@@ -1223,7 +1206,7 @@ def training(dataset, opt, pipe, saving_iterations,
         if not set(existing_blocks).issubset(expected_names):
             raise ValueError("Stage 2 block checkpoints do not match the requested number of blocks")
         if opt.gt_depth and opt.block_overlap:
-            present = [f"block_{index + 1:04d}.pth" in existing_blocks for index in range(len(blocks))]
+            present = [f"block_{index + 1:04d}.pth" in existing_blocks for index in range(opt.num_blocks)]
             if any(present[index] and not present[index - 1] for index in range(1, len(present))):
                 raise ValueError("Overlapping GT-depth blocks must form a completed prefix to resume")
 
@@ -1239,6 +1222,7 @@ def training(dataset, opt, pipe, saving_iterations,
             gaussians.restore_feature(model_params, opt)
             del model_params
 
+    # Setup Pose Optimization
     pose_cameras, pose_optimizer = pose_optimization_setup(cameras, opt, checkpoint)
     pose_aliases = share_camera_poses(
         [stage1_cameras, stage2_cameras, stage3_cameras], pose_cameras,
@@ -1259,6 +1243,8 @@ def training(dataset, opt, pipe, saving_iterations,
         
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
+    
+    # Setup Per View Light Refinement
     use_light_refinement = getattr(opt, "use_light_refinement", False)
     light_refinement = None
     light_optimizer = None
@@ -1283,7 +1269,7 @@ def training(dataset, opt, pipe, saving_iterations,
                 checkpoint, light_refinement, light_optimizer, camera_names,
             )
 
-    # Stage 1 training
+    # Stage 1 training: no desification, all Gaussians are trained
     train_stage(scene, gaussians, cameras, dataset, opt, pipe, background, opt.iterations,
                 "stage1", level, depth_optimizer, tb_writer, test_every, 0, debug_from, first_iter,
                 saving_iterations=set(saving_iterations) | {opt.iterations // 2, opt.iterations},
@@ -1292,8 +1278,6 @@ def training(dataset, opt, pipe, saving_iterations,
                 depth_cameras=depth_cameras, pose_cameras=pose_cameras,
                 pose_optimizer=pose_optimizer, pose_aliases=pose_aliases)
 
-    blocks, regions = partition_spatial_blocks(stage2_cameras, gaussians, opt.num_blocks)
-    
     if first_iter == opt.iterations and (checkpoint is None or
                                          os.path.abspath(checkpoint) != os.path.abspath(stage1_path)):
         os.makedirs(stage1_path, exist_ok=True)
@@ -1307,8 +1291,11 @@ def training(dataset, opt, pipe, saving_iterations,
         save_pose_state(stage1_path, pose_cameras, pose_optimizer)
         scene.save(opt.iterations)
 
-    # Stage 2 training
+    # Stage 2 training: block-wise training
+    blocks, regions = partition_spatial_blocks(stage2_cameras, gaussians, opt.num_blocks)
+
     signature = block_run_signature(stage1_file, blocks, dataset, opt, pipe)
+
     block_paths = [os.path.join(block_dir, f"block_{index + 1:04d}.pth")
                    for index in range(len(blocks))]
     completed_blocks = 0
@@ -1324,6 +1311,7 @@ def training(dataset, opt, pipe, saving_iterations,
     for path, block_cameras in zip(block_paths, blocks):
         if os.path.isfile(path):
             load_block(path, signature, block_cameras, opt.gt_depth, restore_depth=False)
+
     if completed_blocks:
         latest_block = load_block(
             block_paths[completed_blocks - 1], signature, blocks[completed_blocks - 1],
@@ -1335,6 +1323,7 @@ def training(dataset, opt, pipe, saving_iterations,
         pose_aliases = share_camera_poses(
             [stage1_cameras, stage2_cameras, stage3_cameras], pose_cameras,
         )
+
     if use_light_refinement and completed_blocks:
         if "light_refinement" not in latest_block or "light_optimizer" not in latest_block:
             raise ValueError("Completed block checkpoint is missing light-refinement state")
@@ -1345,9 +1334,12 @@ def training(dataset, opt, pipe, saving_iterations,
             raise ValueError("Completed block has incompatible light-refinement state")
         light_refinement.load_state_dict(light_state["state_dict"])
         light_optimizer.load_state_dict(latest_block["light_optimizer"])
+
     os.makedirs(block_dir, exist_ok=True)
     move_gaussians(gaussians, "cpu")
     torch.cuda.empty_cache()
+
+    # Stage 2 training: iterate over blocks
     step = opt.iterations
     for index, block_cameras in enumerate(blocks):
         block_path = block_paths[index]
@@ -1397,7 +1389,7 @@ def training(dataset, opt, pipe, saving_iterations,
         depth_optimizer = None
         torch.cuda.empty_cache()
 
-    # Stage 3 training
+    # Stage 3 training: finetune all Gaussians
     scene.gaussians = None
     del gaussians
     gaussians = merge_block_gaussians(block_paths, signature, blocks, dataset, opt)
@@ -1406,6 +1398,7 @@ def training(dataset, opt, pipe, saving_iterations,
     gaussians.max_radii2D = torch.zeros(gaussians.get_xyz.shape[0], device=background.device)
     gaussians.training_setup(opt)
     reset_stage3_opacity(gaussians, block_strategy)
+
     if opt.gt_depth:
         depth_cameras, depth_optimizer = depth_calibration_setup(
             stage3_cameras, dataset, opt, None, lr_scale=0.1,
@@ -1423,6 +1416,7 @@ def training(dataset, opt, pipe, saving_iterations,
     os.makedirs(final_path, exist_ok=True)
     scene.save(step + opt.finetune_iterations)
     torch.save((gaussians.capture_feature(), opt.finetune_iterations), os.path.join(final_path, "gaussians.pth"))
+    gaussians.save_ply(os.path.join(final_path, "point_cloud.ply"))
     save_pose_state(final_path, pose_cameras, pose_optimizer)
     if light_refinement is not None:
         torch.save(
@@ -1547,10 +1541,6 @@ if __name__ == "__main__":
     opt_args = op.extract(args)
     pipe_args = pp.extract(args)
 
-    dataset_args.im_path = os.path.join(dataset_args.im_path, args.level, args.encoder)
-    dataset_args.lf_path = os.path.join(dataset_args.lf_path, args.level, args.encoder)
-
-    opt_args.vl_feature_dim = 512
     opt_args.margin = args.margin
     opt_args.visibility_depth_tolerance = args.visibility_depth_tolerance
     dataset_args.load_all_images = args.load_all_images

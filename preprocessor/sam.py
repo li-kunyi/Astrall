@@ -41,11 +41,7 @@ class SAMProcessor:
 
 
     def process_images(self, img, name, root_folder, empty_bg=True):
-        try:
-            seg_images, seg_maps = self.sam_encoder(img, empty_bg)
-        except Exception as e:
-            print(f"[WARNING] Failed to process image {name}: {e}")
-            return
+        seg_images, seg_maps = self.sam_encoder(img, empty_bg)
 
         # save all segmentations (seg_maps: image size, seg_images: resiezed)
         save_folder = os.path.join(root_folder, 'SAM')

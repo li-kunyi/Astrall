@@ -1,5 +1,7 @@
-def select_frame_range(file_names, start_frame=0, end_frame=None):
+def select_frame_range(file_names, start_frame=0, end_frame=None, kf_every=1):
     frame_count = len(file_names)
+    if kf_every < 1:
+        raise ValueError(f"kf_every must be positive, got {kf_every}")
     if start_frame < 0:
         raise ValueError(f"start_frame must be non-negative, got {start_frame}")
     if end_frame is None:
@@ -14,4 +16,4 @@ def select_frame_range(file_names, start_frame=0, end_frame=None):
             f"Frame range {start_frame}-{end_frame} is outside the dataset "
             f"with {frame_count} frames (valid indices: 0-{frame_count - 1})"
         )
-    return file_names[start_frame : end_frame + 1]
+    return file_names[start_frame : end_frame + 1 : kf_every]

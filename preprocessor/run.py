@@ -29,6 +29,13 @@ if __name__ == '__main__':
         default=None,
         help='Last sorted frame index to process (inclusive, zero-based; default: last frame).',
     )
+    parser.add_argument(
+        '--kf-every',
+        '--kf_every',
+        type=int,
+        default=1,
+        help='Process every Kth frame starting at start-frame (positive integer; default: 1).',
+    )
     parser.add_argument('--resolution', type=int, default=-1)
     parser.add_argument('--segmentation_method', choices=['sam', 'fastsam'], default='sam')
     parser.add_argument('--sam_ckpt_path', type=str, default="ckpt/sam_vit_h_4b8939.pth")
@@ -44,12 +51,12 @@ if __name__ == '__main__':
         img_folder = os.path.join(dataset_path, 'images')
 
     all_files = sorted(os.listdir(img_folder))
-    data_list = select_frame_range(all_files, args.start_frame, args.end_frame)
+    data_list = select_frame_range(all_files, args.start_frame, args.end_frame, args.kf_every)
     save_folder = os.path.join(dataset_path, 'preprocess')
     end_frame = args.end_frame if args.end_frame is not None else len(all_files) - 1
     print(
         f"Running: {dataset_path} | frames {args.start_frame}-{end_frame} "
-        f"(inclusive, {len(data_list)} of {len(all_files)})"
+        f"(inclusive, every {args.kf_every} frame(s), {len(data_list)} of {len(all_files)})"
     )
 
     if args.segmentation_method == 'sam':
@@ -105,7 +112,7 @@ if __name__ == '__main__':
                 empty_bg=args.empty_bg,
             )
 
-    # Feature Encoding: option: dinotxt, dinov3, clip
+    # Feature Encoding: option: dinotxt, dinov3, clip, fastclip, siglip
     print(f"Extract features, method: {args.encoder}")
     if args.encoder == 'dinotxt':
         from dinotxt import DinoTxtWrapper
@@ -119,8 +126,11 @@ if __name__ == '__main__':
     elif args.encoder == 'fastclip':
             from fastCLIP import OpenCLIPNetwork, OpenCLIPNetworkConfig
             model = OpenCLIPNetwork(OpenCLIPNetworkConfig)
+    elif args.encoder == 'siglip':
+        from SigLIP import SigLIPNetwork
+        model = SigLIPNetwork()
     else:
-        raise("WRONG ENCODER TYPE!")
+        raise ValueError(f"Unsupported encoder: {args.encoder}")
 
     feature_extractor = FeatureExtractor(save_folder, model)
     for file_name in tqdm(data_list, desc="Processing files"):

@@ -32,6 +32,10 @@ def create_encoder(encoder_name):
         from fastCLIP import OpenCLIPNetwork, OpenCLIPNetworkConfig
 
         return OpenCLIPNetwork(OpenCLIPNetworkConfig)
+    if encoder_name == "siglip":
+        from SigLIP import SigLIPNetwork
+
+        return SigLIPNetwork()
     raise ValueError(f"Unsupported encoder: {encoder_name}")
 
 
@@ -53,6 +57,13 @@ def main():
         type=int,
         default=None,
         help="Last sorted frame index to process (inclusive, zero-based; default: last frame).",
+    )
+    parser.add_argument(
+        "--kf-every",
+        "--kf_every",
+        type=int,
+        default=1,
+        help="Process every Kth frame starting at start-frame (positive integer; default: 1).",
     )
     parser.add_argument("--resolution", type=int, default=-1)
     parser.add_argument(
@@ -80,13 +91,14 @@ def main():
         all_image_names,
         args.start_frame,
         args.end_frame,
+        args.kf_every,
     )
     save_folder = os.path.join(dataset_path, "preprocess")
     os.makedirs(save_folder, exist_ok=True)
     end_frame = args.end_frame if args.end_frame is not None else len(all_image_names) - 1
     print(
         f"Running streaming preprocessing: {dataset_path} | "
-        f"frames {args.start_frame}-{end_frame} (inclusive, "
+        f"frames {args.start_frame}-{end_frame} (inclusive, every {args.kf_every} frame(s), "
         f"{len(image_names)} of {len(all_image_names)})"
     )
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import sys
@@ -21,10 +22,12 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from arguments import ModelParams, OptimizationParams, PipelineParams
+from arguments import OptimizationParams, PipelineParams
 from gaussian_renderer import render
 from model.model import Attention
+from preprocessor.SigLIP import SIGLIP_MODEL, SigLIPNetwork
 from scene.gaussian_model import GaussianModel
+from scripts.feed_forward import read_checkpoint, validate_features, validate_gaussians
 from utils.geometry_utils import depth_to_normal
 from utils.graphics_utils import getProjectionMatrix, getWorld2View2
 from utils.sh_utils import SH2RGB
@@ -113,7 +116,7 @@ class OrbitCamera:
 
 
 def build_feature_colors(features: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
-    valid_indices = torch.nonzero(valid, as_tuple=True)[0]
+    valid_indices = torch.nonzero(valid, as_tuple=True)[0].to(features.device)
     if valid_indices.numel() < 3:
         raise ValueError("At least three valid Gaussians are required for feature visualization.")
     sample_count = min(100_000, valid_indices.numel())
@@ -134,7 +137,7 @@ def build_feature_colors(features: torch.Tensor, valid: torch.Tensor) -> torch.T
     high = np.percentile(valid_colors, 99, axis=0)
     colors[valid_indices_np] = np.clip((valid_colors - low) / np.maximum(high - low, 1e-6), 0, 1)
     colors[~valid.cpu().numpy()] = 0.5
-    return torch.as_tensor(colors, dtype=torch.float32, device=features.device)
+    return torch.as_tensor(colors, dtype=torch.float32, device=valid.device)
 
 
 def score_query(
@@ -142,15 +145,18 @@ def score_query(
     positive_embedding: torch.Tensor,
     negative_embeddings: torch.Tensor,
 ) -> torch.Tensor:
-    features = torch.nan_to_num(F.normalize(language_features.float(), dim=-1))
     positive = F.normalize(positive_embedding.float(), dim=-1).reshape(1, -1)
     negatives = F.normalize(negative_embeddings.float(), dim=-1)
-    positive_similarity = features @ positive.T
-    negative_similarity = features @ negatives.T
-    positive_similarity = positive_similarity.expand_as(negative_similarity)
-    pair_logits = torch.stack((positive_similarity, negative_similarity), dim=-1) * 10
-    positive_probabilities = torch.softmax(pair_logits, dim=-1)[..., 0]
-    return positive_probabilities.min(dim=-1).values
+    scores = []
+    for batch in language_features.split(32768):
+        features = torch.nan_to_num(F.normalize(batch.to(positive.device).float(), dim=-1))
+        positive_similarity = features @ positive.T
+        negative_similarity = features @ negatives.T
+        positive_similarity = positive_similarity.expand_as(negative_similarity)
+        pair_logits = torch.stack((positive_similarity, negative_similarity), dim=-1) * 10
+        positive_probabilities = torch.softmax(pair_logits, dim=-1)[..., 0]
+        scores.append(positive_probabilities.min(dim=-1).values)
+    return torch.cat(scores)
 
 
 def robust_bounding_box(
@@ -306,6 +312,19 @@ def load_slot_count(attention_path: Path) -> int:
 
 
 def load_models(args, device: str):
+    if args.mode == "feed-forward":
+        gaussian_path = Path(args.gaussian_checkpoint).expanduser().resolve()
+        checkpoint, _ = read_checkpoint(gaussian_path, feature=True)
+        params, language_features = checkpoint[:-1], checkpoint[-1]
+        count = validate_gaussians(params)
+        validate_features(language_features, count)
+        degree = math.isqrt(params[3].shape[1] + 1) - 1
+        opt = SimpleNamespace(optimizer_type="default", ins_feature_dim=0)
+        gaussians = GaussianModel(degree, opt.optimizer_type, opt)
+        params = [value.to(device) if isinstance(value, torch.Tensor) else value for value in params]
+        gaussians.restore_feature(params, opt, set_optimizer=False)
+        encoder = SigLIPNetwork(args.siglip_model, device=device)
+        return finish_models(gaussians, language_features, encoder, encoder.tokenize, args, device)
     gaussian_path = Path(args.gaussian_checkpoint).expanduser().resolve()
     attention_path = Path(args.attention_checkpoint).expanduser().resolve()
     encoder_checkpoint = (
@@ -334,27 +353,35 @@ def load_models(args, device: str):
         raise ValueError("--encoder-checkpoint is required when --encoder fastclip is selected.")
 
     defaults_parser = argparse.ArgumentParser(add_help=False)
-    model_defaults = ModelParams(defaults_parser)
     optimization_defaults = OptimizationParams(defaults_parser)
     slot_num = load_slot_count(attention_path)
+    config_path = attention_path / "viewer_config.json"
+    if config_path.is_file():
+        with config_path.open() as config_file:
+            config = json.load(config_file)
+    else:
+        config = {}
     opt = SimpleNamespace(
         optimizer_type="default",
-        ins_feature_dim=optimization_defaults.ins_feature_dim,
-        use_mlp=optimization_defaults.use_mlp,
-        pe_type=optimization_defaults.pe_type,
-        use_rgb=optimization_defaults.use_rgb,
-        use_geometry=optimization_defaults.use_geometry,
-        random_init=optimization_defaults.random_init,
+        ins_feature_dim=config.get("ins_feature_dim", optimization_defaults.ins_feature_dim),
+        use_mlp=config.get("use_mlp", optimization_defaults.use_mlp),
+        pe_type=config.get("pe_type", optimization_defaults.pe_type),
+        use_rgb=config.get("use_rgb", optimization_defaults.use_rgb),
+        use_geometry=config.get("use_geometry", optimization_defaults.use_geometry),
+        random_init=True,
         slot_num=slot_num,
-        hidden_dim=optimization_defaults.hidden_dim,
-        vl_slot_dim=optimization_defaults.vl_slot_dim,
-        vl_feature_dim=512,
-        app_slot_dim=optimization_defaults.ins_feature_dim,
+        hidden_dim=config.get("hidden_dim", optimization_defaults.hidden_dim),
+        vl_slot_dim=config.get("vl_slot_dim", optimization_defaults.vl_slot_dim),
+        vl_feature_dim=config.get("vl_feature_dim", 512),
         use_instance_feature=True,
         use_ins=True,
     )
-    gaussians = GaussianModel(model_defaults.sh_degree, opt.optimizer_type, opt)
     checkpoint, _ = torch.load(gaussian_path, map_location="cpu", weights_only=False)
+    coefficient_count = checkpoint[2].shape[1] + checkpoint[3].shape[1]
+    sh_degree = math.isqrt(coefficient_count) - 1
+    if (sh_degree + 1) ** 2 != coefficient_count:
+        raise ValueError(f"Invalid spherical harmonic coefficient count: {coefficient_count}")
+    gaussians = GaussianModel(sh_degree, opt.optimizer_type, opt)
     checkpoint = [
         value.to(device) if isinstance(value, torch.Tensor) else value
         for value in checkpoint
@@ -370,7 +397,7 @@ def load_models(args, device: str):
 
     attention = Attention(
         feat_dim=opt.ins_feature_dim,
-        vl_feat_dim=512,
+        vl_feat_dim=opt.vl_feature_dim,
         num_slots=slot_num,
         hidden_dim=opt.hidden_dim,
         vl_slot_dim=opt.vl_slot_dim,
@@ -393,18 +420,6 @@ def load_models(args, device: str):
             instance_features = torch.cat((instance_features, attention.PEn(points)), dim=-1)
         output, _ = attention.inference(instance_features.float())
         language_features = output["vl"]
-
-    opacity = gaussians.get_opacity.reshape(-1)
-    valid = (
-        torch.isfinite(points).all(dim=1)
-        & torch.isfinite(language_features).all(dim=1)
-        & torch.isfinite(opacity)
-        & (opacity >= args.opacity_threshold)
-    )
-    if not valid.any():
-        raise RuntimeError("No valid Gaussians remain after applying the opacity threshold.")
-    feature_colors = build_feature_colors(language_features, valid)
-    base_colors = SH2RGB(gaussians.get_features[:, 0]).clamp(0, 1).detach()
 
     if args.encoder == "fastclip":
         mobileclip_package = REPOSITORY_ROOT / "thirdparty" / "ml-mobileclip"
@@ -429,9 +444,26 @@ def load_models(args, device: str):
         clip_model = reparameterize_model(clip_model)
     clip_model = clip_model.eval().to(device)
     tokenizer = open_clip.get_tokenizer(model_name)
+    return finish_models(gaussians, language_features, clip_model, tokenizer, args, device)
+
+
+def finish_models(gaussians, language_features, clip_model, tokenizer, args, device):
+    points = gaussians.get_xyz
+    opacity = gaussians.get_opacity.reshape(-1)
+    feature_finite = torch.cat([
+        torch.isfinite(batch).all(dim=1) for batch in language_features.split(32768)
+    ]).to(points.device)
+    valid = (torch.isfinite(points).all(dim=1) & feature_finite
+             & torch.isfinite(opacity) & (opacity >= args.opacity_threshold))
+    if not valid.any():
+        raise RuntimeError("No valid Gaussians remain after applying the opacity threshold.")
+    feature_colors = build_feature_colors(language_features, valid)
+    base_colors = SH2RGB(gaussians.get_features[:, 0]).clamp(0, 1).detach()
     with torch.inference_mode():
-        tokens = torch.cat([tokenizer(text) for text in NEGATIVE_PROMPTS]).to(device)
+        tokens = tokenizer(list(NEGATIVE_PROMPTS)).to(device)
         negative_embeddings = F.normalize(clip_model.encode_text(tokens).float(), dim=-1)
+    if negative_embeddings.ndim != 2 or negative_embeddings.shape[1] != language_features.shape[1]:
+        raise ValueError("Text embedding dimension does not match Gaussian features")
 
     pipeline = PipelineParams.__new__(PipelineParams)
     pipeline.convert_SHs_python = False
@@ -1125,8 +1157,10 @@ def parse_args(description="Interactive OpenGaFF viewer with text-query highligh
     parser = argparse.ArgumentParser(
         description=description
     )
-    parser.add_argument("--gaussian-checkpoint", required=True, help="Path to gaussians.pth")
-    parser.add_argument("--attention-checkpoint", required=True, help="Directory containing attn_module.pth")
+    parser.add_argument("--mode", choices=("per-scene", "feed-forward"), default="per-scene")
+    parser.add_argument("--gaussian-checkpoint", help="Per-scene or feed-forward Gaussian checkpoint")
+    parser.add_argument("--attention-checkpoint", help="Directory containing per-scene attn_module.pth")
+    parser.add_argument("--siglip-model", default=SIGLIP_MODEL, help="SigLIP2 model ID or local model directory")
     parser.add_argument(
         "--encoder",
         choices=("clip", "fastclip"),
@@ -1144,7 +1178,14 @@ def parse_args(description="Interactive OpenGaFF viewer with text-query highligh
     parser.add_argument("--width", type=int, default=960)
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--background", choices=("white", "black"), default="white")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.mode == "per-scene" and not (args.gaussian_checkpoint and args.attention_checkpoint):
+        parser.error("per-scene mode requires --gaussian-checkpoint and --attention-checkpoint")
+    if args.mode == "feed-forward":
+        if not args.gaussian_checkpoint:
+            parser.error("feed-forward mode requires --gaussian-checkpoint")
+        args.encoder = "siglip2"
+    return args
 
 
 def main():

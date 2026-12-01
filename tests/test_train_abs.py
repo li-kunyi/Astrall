@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+import numpy as np
 
 import train_abs
 import train_block
@@ -14,6 +15,17 @@ from model.light_refinement import LightRefinement
 
 
 class AbsDensificationTests(unittest.TestCase):
+    def test_loads_legacy_block_with_numpy_spatial_scale(self):
+        state = {
+            "signature": "signature", "merge_format": "spatial_region_v1",
+            "region": {}, "depth_calibration": None, "spatial_lr_scale": np.float64(1.0),
+        }
+        with tempfile.TemporaryDirectory() as output:
+            path = os.path.join(output, "block.pth")
+            torch.save(state, path)
+            loaded = train_abs.load_block(path, "signature", [], False)
+            self.assertEqual(loaded["spatial_lr_scale"], 1.0)
+
     def test_opacity_strategy_copies_all_and_concatenates_blocks(self):
         class FakeGaussian:
             def __init__(self, sh_degree, optimizer_type, opt):
@@ -239,6 +251,7 @@ class AbsDensificationTests(unittest.TestCase):
                 final_path = os.path.join(output, "l", "ckpt1")
                 final_model = torch.load(os.path.join(final_path, "gaussians.pth"), weights_only=False)
                 self.assertEqual(final_model[0][1].shape[0], 2)
+                self.assertTrue(os.path.isfile(os.path.join(final_path, "point_cloud.ply")))
                 hashes = [train_abs.file_sha256(path) for path in paths]
                 with patch.object(train_abs, "block_visibility", side_effect=AssertionError("retrained")):
                     train_abs.training(dataset, opt, SimpleNamespace(debug=False), [], tb_writer=Mock())

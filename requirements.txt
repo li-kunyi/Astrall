@@ -9,3 +9,4 @@ typing
 pathlib
 mediapy
 scikit-learn
+transformers==4.57.3

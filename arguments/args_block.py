@@ -106,9 +106,6 @@ class OptimizationParams(ParamGroup):
         self.cam_rotation_lr = 0.0005
         self.cam_translation_lr = 0.001
 
-        self.ins_feature_lr = 0.005
-        self.mlp_lr = 0.001
-
         self.percent_dense = 0.001
         self.lambda_dssim = 0.2
         self.denoise_gt_image = False
@@ -152,23 +149,6 @@ class OptimizationParams(ParamGroup):
         self.lambda_gt_depth = 1.0
         self.lambda_gt_depth_normal = 0.05
         self.gt_depth_lr = 0.05
-
-        # Stage 2: Semantic Training
-        self.use_rgb = False
-        self.use_geometry = False
-        self.random_init = True  # slots init
-
-        self.attn_lr = 1e-3
-
-        self.semantic_iterations = 10000
-
-        self.lambda_ent = 0.001
-
-        self.ins_feature_dim = 16
-        self.vl_feature_dim = 512
-        self.slot_num = 128  # only used if random_init is True
-        self.hidden_dim = 64
-        self.vl_slot_dim = 512
 
         self.verbose = True
         self.image_mask = False
