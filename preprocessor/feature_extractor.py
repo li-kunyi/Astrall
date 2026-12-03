@@ -37,6 +37,7 @@ class FeatureExtractor:
         tiles = torch.from_numpy(seg_images[level]).to("cuda")
 
         with torch.no_grad():
+            tiles = torch.clip(tiles, 0.0, 1.0)
             feat = self.model.encode_image(tiles)
             img_embed = feat.detach().cpu().half()
             mask = {level: seg_maps[level]}

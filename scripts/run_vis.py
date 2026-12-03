@@ -8,77 +8,70 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def positive_int(value):
-    number = int(value)
-    if number <= 0:
-        raise argparse.ArgumentTypeError("must be positive")
-    return number
-
-
 def run(command):
     print("+", subprocess.list2cmdline(command), flush=True)
     subprocess.run(command, cwd=ROOT, check=True)
 
 
-def require_file(path):
-    if not path.is_file():
-        raise FileNotFoundError(f"Expected pipeline output not found: {path}")
+def resolve_file(parser, path, names, option):
+    path = path.expanduser().resolve()
+    if path.is_file():
+        return path
+    if path.is_dir():
+        matches = [path / name for name in names if (path / name).is_file()]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            parser.error(f"{option} contains multiple matching files; specify the file directly: {path}")
+    parser.error(f"{option} must be a file or directory containing {', '.join(names)}: {path}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train 3DGS, preprocess, train semantics, and launch the viewer.")
-    parser.add_argument("--dataset", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True, help="New or empty output directory")
-    parser.add_argument("--sam-checkpoint", type=Path, help="Segmentation checkpoint (required in per-scene mode)")
+    parser = argparse.ArgumentParser(description="Launch the Gaussian language-feature viewer.")
     parser.add_argument("--mode", choices=("per-scene", "feed-forward"), default="per-scene")
-    parser.add_argument("--stream", action="store_true", help="Preprocess one image at a time")
-    parser.add_argument("--start-frame", type=int, default=0)
-    parser.add_argument("--end-frame", type=int)
-    parser.add_argument("--kf-every", type=positive_int, default=1)
-    parser.add_argument("--segmentation", choices=("sam", "fastsam"), default="sam")
-    parser.add_argument("--resolution", type=int, default=-1, help="Preprocessing image width")
-    parser.add_argument("--stage1-iterations", type=positive_int, default=10000)
-    parser.add_argument("--block-iterations", type=positive_int, default=30000)
-    parser.add_argument("--finetune-iterations", type=positive_int, default=45000)
-    parser.add_argument("--num-blocks", type=positive_int, default=16)
-    parser.add_argument("--instance-iterations", type=positive_int, default=60000)
-    parser.add_argument("--semantic-iterations", type=positive_int, default=10000)
-    parser.add_argument("--sh-degree", type=int, default=0)
-    parser.add_argument("--appearance-arg", action="append", default=[], help="Extra train_abs.py argument; repeat, e.g. --appearance-arg=--gt_depth --appearance-arg=False")
-    parser.add_argument("--semantic-arg", action="append", default=[], help="Extra train_semantic.py argument; repeat for each token")
-    parser.add_argument("--chorus-python", help="Python executable in a compatible Chorus environment")
-    parser.add_argument("--chorus-checkpoint", help="Chorus checkpoint path or model identifier")
-    parser.add_argument("--chorus-block-size", type=positive_int, default=8)
-    parser.add_argument("--siglip-model", default="google/siglip2-so400m-patch16-512",
-                        help="SigLIP2 model ID or local directory for feed-forward text queries")
-    parser.add_argument("--no-viewer", action="store_true")
+    parser.add_argument("--gaussian_dir", "--gaussian-dir", type=Path, required=True,
+                        help="Directory containing gaussians.pth, or the checkpoint file")
+    parser.add_argument("--language_feature_dir", "--language-feature-dir", type=Path,
+                        help="Feed-forward per-Gaussian language feature directory or file")
+    parser.add_argument("--mlp_dir", "--mlp-dir", type=Path,
+                        help="Per-scene directory containing mlp.pth, or the file")
+    parser.add_argument("--attn_dir", "--attn-dir", type=Path,
+                        help="Per-scene directory containing attn_module.pth, or the file")
+    parser.add_argument("--encoder", type=str.lower, choices=("clip", "siglip"),
+                        help="Text encoder (default: clip for per-scene, siglip for feed-forward)")
+    parser.add_argument("--encoder-checkpoint", "--encoder_checkpoint",
+                        help="CLIP weights file or SigLIP model ID/local directory")
     args = parser.parse_args()
 
-    dataset = args.dataset.expanduser().resolve()
-    output = args.output.expanduser().resolve()
-    if not dataset.is_dir():
-        parser.error(f"dataset directory not found: {dataset}")
-    checkpoint = args.sam_checkpoint.expanduser().resolve() if args.sam_checkpoint else None
-    if args.mode == "per-scene" and (checkpoint is None or not checkpoint.is_file()):
-        parser.error("per-scene mode requires an existing --sam-checkpoint")
-    if args.mode == "feed-forward" and not args.chorus_python:
-        parser.error("feed-forward mode requires --chorus-python from a compatible Chorus environment")
-    if output.exists() and (not output.is_dir() or any(output.iterdir())):
-        parser.error(f"output must be a new or empty directory: {output}")
-
-    appearance = output / "appearance"
-    semantic = output / "semantic"
-    gaussian_dir = appearance / "l" / f"ckpt{args.finetune_iterations}"
-    instance_dir = semantic / "l" / f"ckpt{args.instance_iterations}"
-    attention_dir = semantic / "l" / f"ckpt_attn{args.semantic_iterations}"
-    python = sys.executable
-
-    # Visualize Results
-    if not args.no_viewer:
-        run([python, "-m", "vis.interactive_feature_viewer.app", "--mode", "per-scene",
-             "--gaussian-checkpoint", str(instance_dir / "gaussians.pth"),
-             "--attention-checkpoint", str(attention_dir)])
-    print(f"3DGS: {gaussian_dir}\nSemantic checkpoint: {instance_dir}\nAttention checkpoint: {attention_dir}")
+    gaussian = resolve_file(parser, args.gaussian_dir, ("gaussians.pth", "gaussian.pth"), "--gaussian_dir")
+    command = [sys.executable, "-m", "vis.interactive_feature_viewer.app",
+               "--mode", args.mode, "--gaussian-checkpoint", str(gaussian)]
+    if args.mode == "feed-forward":
+        if args.language_feature_dir is None:
+            parser.error("feed-forward mode requires --language_feature_dir")
+        if args.mlp_dir is not None or args.attn_dir is not None:
+            parser.error("--mlp_dir and --attn_dir are only used in per-scene mode")
+        features = resolve_file(
+            parser, args.language_feature_dir,
+            ("lang_feat.pth", "lang_feat.pt", "gaussians_lang_feat.pth", "gaussians_lang_feat.pt"),
+            "--language_feature_dir",
+        )
+        command.extend(("--language-feature-checkpoint", str(features)))
+    else:
+        if args.mlp_dir is None or args.attn_dir is None:
+            parser.error("per-scene mode requires --mlp_dir and --attn_dir")
+        if args.language_feature_dir is not None:
+            parser.error("--language_feature_dir is only used in feed-forward mode")
+        mlp = resolve_file(parser, args.mlp_dir, ("mlp.pth",), "--mlp_dir")
+        attention = resolve_file(parser, args.attn_dir, ("attn_module.pth",), "--attn_dir")
+        if mlp.name != "mlp.pth" or attention.name != "attn_module.pth":
+            parser.error("per-scene checkpoint files must be named mlp.pth and attn_module.pth")
+        command.extend(("--mlp-checkpoint", str(mlp.parent),
+                        "--attention-checkpoint", str(attention.parent)))
+    command.extend(("--encoder", args.encoder or ("siglip" if args.mode == "feed-forward" else "clip")))
+    if args.encoder_checkpoint:
+        command.extend(("--encoder-checkpoint", args.encoder_checkpoint))
+    run(command)
 
 
 if __name__ == "__main__":

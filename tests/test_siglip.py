@@ -12,6 +12,22 @@ from preprocessor.SigLIP import SigLIPNetwork
 
 @unittest.skipUnless(importlib.util.find_spec("transformers"), "Transformers is not installed")
 class SigLIPTests(unittest.TestCase):
+    def test_default_and_explicit_model_paths(self):
+        expected = Path(__file__).resolve().parents[1] / "ckpt" / "siglip2-so400m-patch16-512"
+        with patch("preprocessor.SigLIP.Path.is_dir", return_value=True), \
+                patch("transformers.AutoModel.from_pretrained") as model, \
+                patch("transformers.AutoTokenizer.from_pretrained") as tokenizer:
+            SigLIPNetwork(device="cpu")
+            model.assert_called_with(str(expected))
+            tokenizer.assert_called_with(str(expected))
+            SigLIPNetwork("custom-model", device="cpu")
+            model.assert_called_with("custom-model")
+            tokenizer.assert_called_with("custom-model")
+
+        with patch("preprocessor.SigLIP.Path.is_dir", return_value=False):
+            with self.assertRaisesRegex(FileNotFoundError, "SigLIP model directory not found"):
+                SigLIPNetwork(device="cpu")
+
     def test_text_features_match_transformers_siglip2(self):
         from transformers import BatchEncoding, Siglip2Config, Siglip2Model
 
@@ -33,10 +49,13 @@ class SigLIPTests(unittest.TestCase):
             tokens = encoder.tokenize(["chair"])
             actual = encoder.encode_text(tokens)
             with torch.no_grad():
-                expected = torch.nn.functional.normalize(model.get_text_features(**tokens).float(), dim=-1)
+                expected = model.get_text_features(**tokens)
+                if not isinstance(expected, torch.Tensor):
+                    expected = expected.pooler_output
+                expected = torch.nn.functional.normalize(expected.float(), dim=-1)
             torch.testing.assert_close(actual, expected)
             factory.return_value.assert_called_once_with(
-                ["chair"], padding="max_length", truncation=True, return_tensors="pt"
+                ["chair"], padding="max_length", max_length=8, truncation=True, return_tensors="pt"
             )
 
     def test_image_features_match_transformers_processor_and_model(self):
@@ -59,6 +78,8 @@ class SigLIPTests(unittest.TestCase):
             processed = processor(images=images, do_rescale=False, return_tensors="pt")
             with torch.no_grad():
                 expected = model.get_image_features(**processed)
+                if not isinstance(expected, torch.Tensor):
+                    expected = expected.pooler_output
             torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
             self.assertEqual(actual.shape, (9, 16))
             with self.assertRaisesRegex(ValueError, "non-empty"):
@@ -84,6 +105,8 @@ class SigLIPTests(unittest.TestCase):
             processed = processor(images=images, do_rescale=False, return_tensors="pt")
             with torch.no_grad():
                 expected = model.get_image_features(**processed)
+                if not isinstance(expected, torch.Tensor):
+                    expected = expected.pooler_output
             torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
             self.assertEqual(actual.shape, (9, 16))
 

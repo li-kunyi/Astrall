@@ -1,11 +1,18 @@
 CUDA_VISIBLE_DEVICES=0 \
 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 \
-python train_abs.py \
+# python train_abs.py \
+#     -s /root/autodl-fs/MT20261102-152123_origin_joint_20M_COLMAP \
+#     -m output/MT20261102-152123_block_1202 \
+#     --encoder clip \
+#     --ckpt_path output/MT20261102-152123_block_1202/ckpt10000 \
+#     --downsample_factor 2
+
+python train_semantic.py \
     -s /root/autodl-fs/MT20261102-152123_origin_joint_20M_COLMAP \
-    -m output/MT20261102-152123_block_1126 \
-    --encoder clip \
-    --ckpt_path output/MT20261102-152123_block_1126/ckpt10000 \
-    --downsample_factor 2
+    -m output/MT20261102-152123_block_1202_semantic \
+    --encoder siglip \
+    -r 4 \
+    --ckpt_path output/MT20261102-152123_block_1202/ckpt10000
 
 # render
 # CUDA_VISIBLE_DEVICES=1 \

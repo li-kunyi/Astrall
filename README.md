@@ -129,13 +129,23 @@ machine. `--help` lists stage iteration counts and repeated `--appearance-arg`
 and `--semantic-arg` options for additional training parameters. Preprocessing
 writes to the dataset's `preprocess` directory and reuses existing segmentation
 files; semantic training uses only cameras with complete preprocessed features.
+Frames without feature or segmentation files are skipped before their images
+are loaded, including with `--load_all_images`; instance training also requires
+compressed features, which are generated when missing.
 PCA compression requires at least 16 extracted segments with the default
 instance feature dimension.
 
 The final 3DGS files are `appearance/l/ckpt<finetune-iterations>/gaussians.pth`
 and `point_cloud.ply`. The per-scene viewer loads the instance checkpoint in
 `semantic/l/ckpt<instance-iterations>` and the attention checkpoint in
-`semantic/l/ckpt_attn<semantic-iterations>`. CLIP weights must be available to
+`semantic/l/ckpt_attn<semantic-iterations>`. The instance checkpoint directory
+also contains `lang_feat.pth`, a CPU float32 tensor of shape `(N, D)` in the same Gaussian
+order as the instance checkpoint (`D` is the language feature dimension).
+It is computed in batches with the same per-Gaussian inference as the viewer;
+RGB and geometry inputs, when enabled, use the Gaussian's DC color and position.
+The exported tensor requires approximately `N * D * 4` bytes of CPU memory and
+disk space.
+CLIP weights must be available to
 the preprocessor and viewer.
 Only load checkpoints from trusted sources; PyTorch checkpoint loading can
 execute code.
@@ -160,12 +170,30 @@ order. PLY inputs do not contain training state or an iteration; those fields
 are `None`, and the SH degree is inferred from the PLY. Missing or filtered
 features cause an error rather than a partial checkpoint.
 
-The viewer uses `google/siglip2-so400m-patch16-512` for feed-forward text
-queries. Its weights must be available locally or downloaded by Transformers;
-`--siglip-model` can point to the same model in a local directory. Run
+The viewer and SigLIP preprocessor load `google/siglip2-so400m-patch16-512`
+from `ckpt/siglip2-so400m-patch16-512` by default. Keep the model weights,
+tokenizer, configuration and image processor files in that directory. The viewer
+also accepts another local directory or model ID via `--encoder-checkpoint`.
+Run
 `python scripts/feed_forward.py --help` to apply Chorus to an existing PLY,
 PTH, or checkpoint directory. Chorus inference and SigLIP viewing require
 their respective model weights and compatible environments.
+
+To visualize existing models, use `scripts/run_vis.py`:
+
+```bash
+python scripts/run_vis.py --mode per-scene \
+  --gaussian_dir /path/to/ckpt --mlp_dir /path/to/ckpt \
+  --attn_dir /path/to/ckpt_attn --encoder clip
+
+python scripts/run_vis.py --mode feed-forward \
+  --gaussian_dir /path/to/gaussians --language_feature_dir /path/to/features \
+  --encoder siglip
+```
+
+The encoder must match the saved language feature space. See the
+[viewer documentation](vis/interactive_feature_viewer/README.md) for accepted
+file names, feature shapes and local encoder weights.
 
 ### Multi-resolution training
 
@@ -212,6 +240,40 @@ the different-resolution copies of each training camera.
 python train_block.py -s <dataset> -m <output> --downsample_factor 1 \
   --num_blocks 16 --block_iterations 30000
 ```
+
+For outdoor scenes, `train_abs.py` and `train_block.py` accept
+`--sky_mask True` (default `True`; use `--sky_mask False` to disable). On fresh initialization this adds a
+trainable Gaussian hemisphere around the input points and all scene cameras.
+Its upward direction is inferred from camera orientations, and its spacing and
+Gaussian scales adapt to the scene and initial point scales. The cameras must
+have a consistent upward orientation; otherwise initialization reports an
+error. This is a geometric sky initialization, not an image segmentation mask.
+Loading a saved PLY or training checkpoint uses its existing Gaussians rather
+than adding another dome. Sky Gaussians remain subject to the existing
+densification and opacity/size pruning rules during training.
+All training outputs retain sky Gaussians. The boundary is saved as
+`sky_bounds.json` with stage 1 and final checkpoints and restored on resume.
+To export a separate model without sky after training, run:
+
+```bash
+python scripts/remove_sky.py --input <output>/l/ckpt<iteration> \
+  --output <new-output-directory>
+```
+
+The script writes a filtered `gaussians.pth`, `point_cloud.ply`, boundary and
+available model sidecars without changing the input. It filters per-Gaussian
+checkpoint attributes and optimizer state together; separately saved language
+features are not filtered and must not be used with the exported model unless
+they are realigned. Use `--bounds /path/to/sky_bounds.json` to select a boundary
+from another checkpoint. Removal uses a fixed sphere centered on the initialized
+dome, with radius midway between the initial scene/camera bounding radius and
+the dome radius. Scene points that move outside are also removed, while sky
+points that move inside remain.
+
+For older checkpoints without this file, enabling sky masking recomputes the
+boundary when resuming training and emits a warning; the original input points
+and camera poses must therefore be unchanged. The export script requires an
+existing boundary file and only trusted PyTorch checkpoints should be used.
 
 Training images must be named `<viewpoint>_cam0`, `<viewpoint>_cam1`, or
 `<viewpoint>_cam2` (plus an image extension). Available training cameras with

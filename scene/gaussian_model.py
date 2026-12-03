@@ -14,7 +14,6 @@ import numpy as np
 from utils.general_utils import inverse_sigmoid, get_expon_lr_func, build_rotation
 from torch import nn
 import os
-import json
 from utils.system_utils import mkdir_p
 from plyfile import PlyData, PlyElement
 from utils.sh_utils import RGB2SH
@@ -28,6 +27,7 @@ try:
     from diff_gaussian_rasterization import SparseGaussianAdam
 except:
     pass
+
 
 class GaussianModel:
 
@@ -67,6 +67,7 @@ class GaussianModel:
         self.ins_optimizer = None
         self.percent_dense = 0
         self.spatial_lr_scale = 0
+        self.sky_bounds = None
         self.setup_functions()
 
         self._ins_opacity = None
@@ -260,7 +261,61 @@ class GaussianModel:
         if self.active_sh_degree < self.max_sh_degree:
             self.active_sh_degree += 1
 
-    def create_from_pcd(self, pcd : BasicPointCloud, cam_infos : int, spatial_lr_scale : float, downsample_factor=1):
+    @staticmethod
+    def _create_sky_dome(points, cam_infos, point_scale):
+        if points.ndim != 2 or points.shape[1] != 3 or len(points) == 0:
+            raise ValueError("Sky dome requires a non-empty point cloud")
+        if not cam_infos or not torch.isfinite(points).all():
+            raise ValueError("Sky dome requires finite points and training cameras")
+
+        rotations = torch.as_tensor(np.stack([camera.R for camera in cam_infos]),
+                                    dtype=points.dtype, device=points.device)
+        translations = torch.as_tensor(np.stack([camera.T for camera in cam_infos]),
+                                       dtype=points.dtype, device=points.device)
+        if not torch.isfinite(rotations).all() or not torch.isfinite(translations).all():
+            raise ValueError("Sky dome requires finite camera poses")
+        camera_positions = -torch.bmm(rotations, translations.unsqueeze(-1)).squeeze(-1)
+        camera_up = -rotations[:, :, 1]
+        norms = torch.linalg.vector_norm(camera_up, dim=1)
+        if (norms <= 1e-8).any():
+            raise ValueError("Sky dome cannot infer up from invalid camera orientations")
+        camera_up = camera_up / norms[:, None]
+        values, vectors = torch.linalg.eigh(camera_up.T @ camera_up)
+        up = vectors[:, -1]
+        mean_up = camera_up.mean(dim=0)
+        direction = torch.dot(up, mean_up)
+        if values[-1] / values.sum() < 0.6 or direction.abs() < 0.1:
+            raise ValueError("Sky dome cannot infer a consistent upward direction from camera poses")
+        if direction < 0:
+            up = -up
+
+        positions = torch.cat((points, camera_positions), dim=0)
+        reference = torch.eye(3, dtype=points.dtype, device=points.device)[torch.argmin(up.abs())]
+        horizontal_x = torch.nn.functional.normalize(reference - torch.dot(reference, up) * up, dim=0)
+        horizontal_y = torch.linalg.cross(up, horizontal_x)
+        basis = torch.stack((horizontal_x, horizontal_y, up), dim=1)
+        local = positions @ basis
+        lower, upper = local.amin(dim=0), local.amax(dim=0)
+        local_center = torch.stack(((lower[0] + upper[0]) / 2,
+                                    (lower[1] + upper[1]) / 2, lower[2]))
+        radius = torch.linalg.vector_norm(local - local_center, dim=1).max() * 1.25
+        if not torch.isfinite(radius) or radius <= 1e-8:
+            raise ValueError("Sky dome requires a scene with non-zero extent")
+        if not torch.isfinite(point_scale) or point_scale <= 0:
+            raise ValueError("Sky dome requires a positive finite Gaussian scale")
+
+        spacing = torch.clamp(point_scale * 4, min=radius / 64, max=radius / 16)
+        count = int(torch.ceil(2 * torch.pi * (radius / spacing).square()).item())
+        index = torch.arange(count, dtype=points.dtype, device=points.device)
+        height = index / (count - 1)
+        angle = index * (torch.pi * (3 - 5 ** 0.5))
+        ring = torch.sqrt((1 - height.square()).clamp_min(0))
+        directions = torch.stack((ring * torch.cos(angle), ring * torch.sin(angle), height), dim=1)
+        dome = (local_center + radius * directions) @ basis.T
+        bounds = {"center": (local_center @ basis.T).tolist(), "radius": (radius * 0.9).item()}
+        return dome, spacing * 0.8, bounds
+
+    def create_from_pcd(self, pcd : BasicPointCloud, cam_infos, spatial_lr_scale : float, downsample_factor=1, sky_mask=False):
         points = pcd.points[::downsample_factor]
         colors = pcd.colors[::downsample_factor]
 
@@ -276,6 +331,19 @@ class GaussianModel:
         dist2 = torch.clamp_min(distCUDA2(torch.from_numpy(np.asarray(points)).float().cuda()), 0.0000001)
         dist2 = torch.clamp_max(dist2, 0.001)
         scales = torch.log(torch.sqrt(dist2))[...,None].repeat(1, 3)
+        self.sky_bounds = None
+        if sky_mask:
+            sky_points, sky_scale, self.sky_bounds = self._create_sky_dome(
+                fused_point_cloud, cam_infos, torch.sqrt(dist2).median(),
+            )
+            sky_count = len(sky_points)
+            fused_point_cloud = torch.cat((fused_point_cloud, sky_points), dim=0)
+            sky_features = torch.zeros((sky_count, 3, (self.max_sh_degree + 1) ** 2),
+                                       dtype=features.dtype, device=features.device)
+            sky_features[:, :, 0] = RGB2SH(torch.full((sky_count, 3), 1.0, device=features.device))
+            features = torch.cat((features, sky_features), dim=0)
+            scales = torch.cat((scales, torch.log(sky_scale).expand(sky_count, 3)), dim=0)
+            print("Number of sky Gaussians at initialisation : ", sky_count)
         rots = torch.zeros((fused_point_cloud.shape[0], 4), device="cuda")
         rots[:, 0] = 1
 

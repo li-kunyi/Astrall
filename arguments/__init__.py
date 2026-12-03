@@ -53,7 +53,7 @@ class ParamGroup:
 
 class ModelParams(ParamGroup): 
     def __init__(self, parser, sentinel=False):
-        self.sh_degree = 3
+        self.sh_degree = 0
         self._source_path = ""
         self._model_path = ""
         self._images = "images"
@@ -85,15 +85,15 @@ class PipelineParams(ParamGroup):
 
 class OptimizationParams(ParamGroup):
     def __init__(self, parser):
-        self.iterations = 60_000
-        self.position_lr_init = 0.000016
-        self.position_lr_final = 0.00000016
+        self.iterations = 5_000
+        self.position_lr_init = 0.0000
+        self.position_lr_final = 0.000000
         self.position_lr_delay_mult = 0.01
-        self.position_lr_max_steps = 60_000
-        self.feature_lr = 0.0025
-        self.opacity_lr = 0.05
-        self.scaling_lr = 0.005
-        self.rotation_lr = 0.001
+        self.position_lr_max_steps = 10_000
+        self.feature_lr = 0.0
+        self.opacity_lr = 0.0
+        self.scaling_lr = 0.0
+        self.rotation_lr = 0.0
 
         self.ins_feature_lr = 0.005
         self.mlp_lr = 0.001
@@ -131,7 +131,7 @@ class OptimizationParams(ParamGroup):
 
         self.attn_lr = 1e-3
 
-        self.semantic_iterations = 10000
+        self.semantic_iterations = 1000
 
         self.lambda_ent = 0.001
 

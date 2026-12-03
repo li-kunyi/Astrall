@@ -52,28 +52,32 @@ class Attention(nn.Module):
         self.proj_k = nn.Linear(vl_slot_dim, hidden_dim)
 
         # Residual linear layers
-        self.residual_connection = nn.Sequential(
-                nn.Linear(hidden_dim, 512),
-                nn.ReLU(),
-                nn.Linear(512, 512),
-                nn.ReLU(),
-                nn.Linear(512, vl_feat_dim)
-            )
+        # self.residual_connection = nn.Sequential(
+        #         nn.Linear(hidden_dim, 512),
+        #         nn.ReLU(),
+        #         nn.Linear(512, 512),
+        #         nn.ReLU(),
+        #         nn.Linear(512, vl_feat_dim)
+        #     )
     
-    def cross_attn(self, app_feat, alpha=1.0):
+    def attention_weights(self, app_feat):
         q = self.proj_q(self.norm_app_feat(app_feat))
         k = self.proj_k(self.norm_vl_slots(self.vl_slots))
-        v = F.normalize(self.vl_slots, dim=-1)
 
         M, D = k.shape
 
         # Attention logits [N, M]
         logits = torch.matmul(q, k.T) / math.sqrt(D)
-        attn = F.softmax(logits, dim=-1)  # softmax over slots
+        return F.softmax(logits, dim=-1)  # softmax over slots
+
+    def cross_attn(self, app_feat, alpha=1.0):
+        attn = self.attention_weights(app_feat)
+        v = F.normalize(self.vl_slots, dim=-1)
 
         # Corss attention: vl reconstruction
         out_vl = torch.matmul(attn, v)
-        vl_feat = alpha * out_vl + (1 - alpha) * self.residual_connection(q)  # set alpha=0 to disable slot attention and only use MLP
+        vl_feat = out_vl
+        # vl_feat = alpha * out_vl + (1 - alpha) * self.residual_connection(q)  # set alpha=0 to disable slot attention and only use MLP
         # vl_feat = F.normalize(vl_feat, dim=-1)
 
         # Concatenate rgb and vl outputs

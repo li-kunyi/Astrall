@@ -12,6 +12,7 @@
 import os
 import math
 import json
+import copy
 import tempfile
 import warnings
 import shutil
@@ -35,6 +36,7 @@ import uuid
 import numpy as np
 from tqdm import tqdm
 from utils.image_utils import psnr
+from utils.semantic_features import infer_language_features
 from utils.viewpoint_sampler import ViewpointSampler, load_camera_image
 from utils.camera_pose import load_saved_poses
 from argparse import ArgumentParser, Namespace
@@ -262,6 +264,7 @@ def instance_losses(viewpoint_cam, gaussians, pipe, bg, dataset, opt, level, ima
             image_mask.float().unsqueeze(0).unsqueeze(0), size=(H, W), mode="nearest",
         ).squeeze(0).squeeze(0).bool()
     gt_feature, valid_mask, gt_instance_masks = viewpoint_cam.load_target_feature(dataset.lf_path, H, W, level=level)
+    render_pkg["gt_feature"] = gt_feature
     gt_instance_masks = F.interpolate(
         gt_instance_masks.unsqueeze(0).unsqueeze(0).float(), size=(H, W), mode="nearest",
     ).squeeze(0).squeeze(0)
@@ -283,6 +286,20 @@ def instance_losses(viewpoint_cam, gaussians, pipe, bg, dataset, opt, level, ima
     return opt.lambda_cons * ins_loss, {"ins_loss": ins_loss}
 
 
+def prepare_semantic_features(feature_dir, opt):
+    feature_files = [name for name in os.listdir(feature_dir) if name.endswith("_feats.npy")]
+    if not feature_files:
+        raise ValueError(f"No preprocessed feature files in {feature_dir}")
+    compressed_missing = any(
+        not os.path.isfile(os.path.join(feature_dir, name[:-10] + "_feats_compressed.npy"))
+        for name in feature_files
+    )
+    if compressed_missing or (
+        not opt.random_init and not os.path.isfile(os.path.join(feature_dir, "cluster.npy"))
+    ):
+        clustering(feature_dir, dim=opt.ins_feature_dim, cluster_feat=not opt.random_init)
+
+
 def semantic_cameras(cameras, feature_dir, require_compressed=False):
     selected = []
     for camera in cameras:
@@ -298,6 +315,21 @@ def semantic_cameras(cameras, feature_dir, require_compressed=False):
     return selected
 
 
+def semantic_scene(dataset, gaussians):
+    scene_dataset = copy.copy(dataset)
+    scene_dataset.load_all_images = False
+    return Scene(scene_dataset, gaussians)
+
+
+def semantic_sampler(cameras, dataset, require_compressed=False):
+    selected = semantic_cameras(cameras, dataset.lf_path, require_compressed)
+    if getattr(dataset, "load_all_images", True):
+        for camera in selected:
+            if not load_camera_image(camera):
+                raise FileNotFoundError(f"Camera image not found: {camera.image_path}")
+    return ViewpointSampler(selected)
+
+
 def save_viewer_config(directory, opt):
     names = ("ins_feature_dim", "use_mlp", "pe_type", "use_rgb", "use_geometry",
              "hidden_dim", "vl_slot_dim", "vl_feature_dim")
@@ -309,7 +341,7 @@ def training(dataset, opt, pipe, saving_iterations,
              level='l', checkpoint=None, debug_from=None, tb_writer=None, test_every=1000):
     first_iter = 0
     gaussians = GaussianModel(dataset.sh_degree, opt.optimizer_type, opt)
-    scene = Scene(dataset, gaussians)
+    scene = semantic_scene(dataset, gaussians)
 
     if checkpoint is not None and os.path.exists(f"{checkpoint}/gaussians.pth"):
         print("Loading existing Gaussian Model.")
@@ -335,9 +367,7 @@ def training(dataset, opt, pipe, saving_iterations,
     # Semantic training does not take all cameras, it only load views with preprocessed VL feature
     cameras = scene.getTrainCameras()
     load_saved_poses(checkpoint, cameras)
-    viewpoint_sampler = ViewpointSampler(
-        semantic_cameras(cameras, dataset.lf_path, require_compressed=opt.use_preprocessed_feature)
-    )
+    viewpoint_sampler = semantic_sampler(cameras, dataset, require_compressed=True)
     ema_loss_for_log = 0.0
 
     progress_bar = tqdm(range(first_iter, opt.iterations), initial=first_iter, total=opt.iterations, desc="Instance Training")
@@ -392,9 +422,10 @@ def training(dataset, opt, pipe, saving_iterations,
             # Visualization
             if iteration % 100 == 0 and opt.verbose:
                 # Appearance render, for visualization
-                render_pkg = render(viewpoint_cam, gaussians, pipe, bg, render_instance=False)
-                image, viewspace_point_tensor, visibility_filter, radii = \
-                    render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
+                appearance_render_pkg = render(viewpoint_cam, gaussians, pipe, bg, render_instance=False)
+                render_pkg["gt_image"] = viewpoint_cam.original_image.cuda()
+                render_pkg["render"], render_pkg["depth"] = \
+                    appearance_render_pkg["render"], appearance_render_pkg["depth"]
                 
                 if "depth_normals" not in render_pkg:
                     depth_normal, _ = depth_to_normal(
@@ -425,7 +456,7 @@ def training_semantic(dataset, opt, pipe, checkpoint_iterations,
                       level='l', checkpoint=None, encoder='clip', tb_writer=None):
     first_iter = 0
     gaussians = GaussianModel(dataset.sh_degree, opt.optimizer_type, opt)
-    scene = Scene(dataset, gaussians)
+    scene = semantic_scene(dataset, gaussians)
 
     if checkpoint is not None and os.path.exists(f"{checkpoint}/gaussians.pth"):
         print("Loading existing Gaussian Model.")
@@ -445,7 +476,7 @@ def training_semantic(dataset, opt, pipe, checkpoint_iterations,
 
     cameras = scene.getTrainCameras()
     load_saved_poses(checkpoint, cameras)
-    viewpoint_sampler = ViewpointSampler(semantic_cameras(cameras, dataset.lf_path))
+    viewpoint_sampler = semantic_sampler(cameras, dataset)
 
     # Set up Attention model
     use_ins = True
@@ -582,9 +613,12 @@ def training_semantic(dataset, opt, pipe, checkpoint_iterations,
             viewpoint_cam.unload_image()
 
     print("\n[ITER {}] Saving Checkpoint".format(iteration))
-    os.makedirs(f"{scene.model_path}/{level}/ckpt_attn{iteration}", exist_ok=True)
-    Attn.save(f"{scene.model_path}/{level}/ckpt_attn{iteration}")
-    save_viewer_config(f"{scene.model_path}/{level}/ckpt_attn{iteration}", opt)
+    attention_dir = os.path.join(scene.model_path, level, f"ckpt_attn{iteration}")
+    os.makedirs(attention_dir, exist_ok=True)
+    Attn.save(attention_dir)
+    save_viewer_config(attention_dir, opt)
+    language_features = infer_language_features(gaussians, Attn, opt)
+    torch.save(language_features, os.path.join(checkpoint, "lang_feat.pth"))
 
     print("Gaussian Vision-Language Training Completed!")
 
@@ -703,25 +737,14 @@ if __name__ == "__main__":
     dataset_args.im_path = os.path.join(dataset_args.im_path, args.level, args.encoder)
     dataset_args.lf_path = os.path.join(dataset_args.lf_path, args.level, args.encoder)
 
-    opt_args.vl_feature_dim = 512
+    opt_args.vl_feature_dim = 512 if args.encoder == 'clip' else 1152
+    opt_args.vl_slot_dim = opt_args.vl_feature_dim
     opt_args.margin = args.margin
     opt_args.gt_depth = args.gt_depth
     dataset_args.load_all_images = args.load_all_images
     dataset_args.downsample_factor = args.downsample_factor
 
-    feature_files = [
-        name for name in os.listdir(dataset_args.lf_path) if name.endswith("_feats.npy")
-    ]
-    if not feature_files:
-        raise ValueError(f"No preprocessed feature files in {dataset_args.lf_path}")
-    compressed_missing = any(
-        not os.path.isfile(os.path.join(dataset_args.lf_path, name[:-10] + "_feats_compressed.npy"))
-        for name in feature_files
-    )
-    if (opt_args.use_preprocessed_feature and compressed_missing) or (
-        not opt_args.random_init and not os.path.isfile(os.path.join(dataset_args.lf_path, "cluster.npy"))
-    ):
-        clustering(dataset_args.lf_path, dim=opt_args.ins_feature_dim, cluster_feat=not opt_args.random_init)
+    prepare_semantic_features(dataset_args.lf_path, opt_args)
 
     log_dir, run_time = prepare_output_and_logger(dataset_args)
     with SummaryWriter(log_dir=log_dir) as tb_writer:

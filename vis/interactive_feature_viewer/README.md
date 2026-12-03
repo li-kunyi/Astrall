@@ -11,44 +11,55 @@ provided by the existing renderer.
 
 ## Launch
 
-Run from the repository root. Supply the Gaussian checkpoint, Attention
-checkpoint directory. By default, text queries use CLIP ViT-B-16 with
-OpenCLIP's `laion2b_s34b_b88k` pretrained weights:
+Run from the repository root. For per-scene models, supply the Gaussian, MLP
+and Attention checkpoint directories:
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 \
-TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 \
-python -m vis.interactive_feature_viewer.app \
-  --gaussian-checkpoint output/MT20261011-174736_loop_people_clean_COLMAP/l/ckpt30000/gaussians.pth \
-  --attention-checkpoint output/MT20261011-174736_loop_people_clean_COLMAP/l/ckpt_attn10000
+python scripts/run_vis.py --mode per-scene \
+  --gaussian_dir output/MT20261011-174736_30_000/l/ckpt30000 \
+  --mlp_dir output/MT20261011-174736_30_000/l/ckpt30000 \
+  --attn_dir output/MT20261011-174736_30_000/l/ckpt_attn10000 \
+  --encoder clip
 ```
 
-To use MobileCLIP2-B instead, append these options to the launch command:
+For feed-forward models, supply a Gaussian checkpoint and a separate tensor
+containing one language feature per Gaussian, in the same order:
 
 ```bash
-  --encoder fastclip \
-  --encoder-checkpoint /path/to/mobileclip2_b.pt
+python scripts/run_vis.py --mode feed-forward \
+  --gaussian_dir /path/to/gaussians \
+  --language_feature_dir /path/to/features \
+  --encoder siglip
 ```
 
-Replace example checkpoint paths with the paths on your machine.
+Each directory option also accepts a file path. Gaussian directories must
+contain `gaussians.pth` or `gaussian.pth`; feature directories must contain
+exactly one of `lang_feat.pth`, `lang_feat.pt`, `gaussians_lang_feat.pth` or
+`gaussians_lang_feat.pt`. The feature file must be a floating-point PyTorch
+tensor of shape `(N, D)`, with `N` matching the Gaussian checkpoint. If a
+directory contains multiple matching files, specify the desired file directly.
 
-By default the app looks for `mlp.pth` beside `gaussians.pth` and uses a white
-background. For new checkpoints, model settings are read from
-`viewer_config.json` alongside `attn_module.pth`; older checkpoints use the
-defaults in `arguments/__init__.py`. The SH degree and slot count are read from
-the checkpoints. Use `--mlp-checkpoint` to provide another MLP directory.
+`--encoder` accepts `clip` or `siglip` (case-insensitive). The defaults are
+CLIP for per-scene and SigLIP for feed-forward. CLIP uses ViT-B-16 with
+OpenCLIP's `laion2b_s34b_b88k` weights; SigLIP uses
+`google/siglip2-so400m-patch16-512` from
+`ckpt/siglip2-so400m-patch16-512` by default. Use `--encoder-checkpoint` for a local
+CLIP weights file or a SigLIP model ID/local directory. The encoder must match
+the one that produced the language features; incompatible embedding dimensions
+are rejected, but equal dimensions alone do not guarantee compatibility.
 
-For a Chorus feed-forward checkpoint containing Gaussian parameters and SigLIP2
-features, use:
+The app also supports direct launch and existing combined Chorus checkpoints:
 
 ```bash
 python -m vis.interactive_feature_viewer.app --mode feed-forward \
-  --gaussian-checkpoint output/scene/semantic/gaussians_siglip.pth
+  --gaussian-checkpoint output/scene/semantic/gaussians_siglip.pth \
+  --encoder siglip
 ```
 
-Feed-forward queries use `google/siglip2-so400m-patch16-512`. Supply
-`--siglip-model /path/to/local/model` to use a local copy of those weights.
-Per-scene mode uses CLIP or MobileCLIP. Only load trusted checkpoints.
+Direct launch also retains `--encoder fastclip` with `--encoder-checkpoint`
+for MobileCLIP2-B. Per-scene model settings are read from `viewer_config.json`
+alongside `attn_module.pth`; older checkpoints use defaults in
+`arguments/__init__.py`. Only load trusted checkpoints.
 
 ## Controls
 
@@ -69,6 +80,10 @@ Per-scene mode uses CLIP or MobileCLIP. Only load trusted checkpoints.
   feature (Attention in per-scene mode, Chorus in feed-forward mode). Selected Gaussians are shown by blending their original RGB
   colors with red; unselected Gaussians retain their original colors at 70%
   brightness.
+- In per-scene mode the viewer caches Gaussian-to-slot attention weights rather
+  than a full language vector per Gaussian. Text similarities are computed in
+  slot space, including the reconstructed feature norm; PCA colors are also
+  computed in an equivalent slot-derived space. PCA component signs may differ.
 - Adjust **Match threshold** to change the selection. **Show selected Gaussians only**
   hides the unselected points in query mode and displays the selected Gaussians
   with their original RGB colors instead of the query heatmap. Enabling it also

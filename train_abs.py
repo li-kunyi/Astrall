@@ -33,6 +33,7 @@ from utils.geometry_utils import depth_to_normal, depths_to_points
 from gaussian_renderer import render
 import sys
 from scene import Scene, GaussianModel
+from utils.sky_utils import load_sky_bounds, save_sky_bounds
 from utils.general_utils import safe_state, get_expon_lr_func
 import uuid
 import numpy as np
@@ -1117,6 +1118,7 @@ def train_stage(scene, gaussians, cameras, dataset, opt, pipe, background, itera
             if stage == "stage1" and iteration in saving_iterations:
                 path = os.path.join(scene.model_path, f"ckpt{iteration}")
                 os.makedirs(path, exist_ok=True)
+                save_sky_bounds(path, getattr(scene, "sky_bounds", None))
                 torch.save((gaussians.capture_feature(), iteration), os.path.join(path, "gaussians.pth"))
                 if use_light_refinement:
                     save_light_refinement_checkpoint(
@@ -1216,6 +1218,9 @@ def training(dataset, opt, pipe, saving_iterations,
         if not os.path.isfile(checkpoint_file):
             print(f"Stage 1 checkpoint not found: {checkpoint_file}, starting from scratch.")
         else:
+            scene.sky_bounds = load_sky_bounds(
+                checkpoint, getattr(dataset, "sky_mask", False), getattr(scene, "sky_bounds", None),
+            )
             model_params, first_iter = torch.load(checkpoint_file, weights_only=False)
             if first_iter < 0 or first_iter > opt.iterations or any(x is not None for x in model_params[7:11]):
                 raise ValueError("Checkpoint must contain a stage 1 model without instance features")
@@ -1281,6 +1286,7 @@ def training(dataset, opt, pipe, saving_iterations,
     if first_iter == opt.iterations and (checkpoint is None or
                                          os.path.abspath(checkpoint) != os.path.abspath(stage1_path)):
         os.makedirs(stage1_path, exist_ok=True)
+        save_sky_bounds(stage1_path, getattr(scene, "sky_bounds", None))
         torch.save((gaussians.capture_feature(), opt.iterations), os.path.join(stage1_path, "gaussians.pth"))
         if use_light_refinement:
             save_light_refinement_checkpoint(
@@ -1290,6 +1296,9 @@ def training(dataset, opt, pipe, saving_iterations,
             save_depth_calibration(stage1_path, depth_cameras, depth_optimizer)
         save_pose_state(stage1_path, pose_cameras, pose_optimizer)
         scene.save(opt.iterations)
+
+    if os.path.isfile(stage1_file) and not os.path.isfile(os.path.join(stage1_path, "sky_bounds.json")):
+        save_sky_bounds(stage1_path, getattr(scene, "sky_bounds", None))
 
     # Stage 2 training: block-wise training
     blocks, regions = partition_spatial_blocks(stage2_cameras, gaussians, opt.num_blocks)
@@ -1412,8 +1421,10 @@ def training(dataset, opt, pipe, saving_iterations,
                 pose_aliases=pose_aliases)
 
     # Save final stage model and features
+    bounds = getattr(scene, "sky_bounds", None)
     final_path = os.path.join(scene.model_path, level, f"ckpt{opt.finetune_iterations}")
     os.makedirs(final_path, exist_ok=True)
+    save_sky_bounds(final_path, bounds)
     scene.save(step + opt.finetune_iterations)
     torch.save((gaussians.capture_feature(), opt.finetune_iterations), os.path.join(final_path, "gaussians.pth"))
     gaussians.save_ply(os.path.join(final_path, "point_cloud.ply"))

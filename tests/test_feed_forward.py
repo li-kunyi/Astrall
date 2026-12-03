@@ -24,6 +24,20 @@ def gaussian_params():
 
 
 class FeedForwardTests(unittest.TestCase):
+    def test_viewer_accepts_encoder_selection_in_both_modes(self):
+        from vis.interactive_feature_viewer.app import parse_args
+
+        feed = ["viewer", "--mode", "feed-forward", "--gaussian-checkpoint", "gaussian.pth"]
+        with patch.object(sys, "argv", feed):
+            self.assertEqual(parse_args().encoder, "siglip")
+        with patch.object(sys, "argv", feed + ["--encoder", "CLIP"]):
+            self.assertEqual(parse_args().encoder, "clip")
+        with patch.object(sys, "argv", [
+            "viewer", "--gaussian-checkpoint", "gaussian.pth",
+            "--attention-checkpoint", "attention", "--encoder", "SigLIP",
+        ]):
+            self.assertEqual(parse_args().encoder, "siglip")
+
     def test_subprocess_contract_with_simulated_chorus(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -137,6 +151,91 @@ class FeedForwardTests(unittest.TestCase):
         expected = torch.softmax(torch.stack((pos, neg), dim=-1) * 10, dim=-1)[..., 0].min(dim=-1).values
         torch.testing.assert_close(actual, expected)
 
+    def test_per_scene_slot_query_matches_reconstructed_features(self):
+        from vis.interactive_feature_viewer.app import score_query, score_slot_query
+
+        torch.manual_seed(4)
+        for dim in (512, 1152):
+            slots = torch.nn.functional.normalize(torch.randn(6, dim), dim=-1)
+            slots[1] = -slots[0]
+            slots[2] = 0
+            weights = torch.softmax(torch.randn(23, 6), dim=-1)
+            weights[0] = torch.tensor([0.5, 0.5, 0, 0, 0, 0])
+            weights[1] = torch.tensor([0, 0, 1, 0, 0, 0])
+            weights[2] = float("nan")
+            positive = torch.randn(1, dim)
+            negatives = torch.randn(4, dim)
+            basis = torch.linalg.qr(slots.T, mode="r").R
+            expected = score_query(weights @ slots, positive, negatives)
+            actual = score_slot_query(weights, slots, basis, positive, negatives)
+            torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+
+    def test_per_scene_pca_uses_slot_space(self):
+        from vis.interactive_feature_viewer.app import build_feature_colors
+
+        torch.manual_seed(5)
+        slots = torch.nn.functional.normalize(torch.randn(5, 20), dim=-1)
+        weights = torch.softmax(torch.randn(50, 5), dim=-1)
+        valid = torch.ones(50, dtype=torch.bool)
+        basis = torch.linalg.qr(slots.T, mode="r").R
+        colors = build_feature_colors(weights, valid, basis)
+        original = build_feature_colors(weights @ slots, valid)
+        # PCA component signs are arbitrary.
+        for axis in range(3):
+            self.assertTrue(
+                torch.allclose(colors[:, axis], original[:, axis], atol=2e-5)
+                or torch.allclose(colors[:, axis], 1 - original[:, axis], atol=2e-5)
+            )
+
+    def test_per_scene_slot_query_batches_gaussians(self):
+        from vis.interactive_feature_viewer.app import score_query, score_slot_query
+
+        torch.manual_seed(7)
+        slots = torch.nn.functional.normalize(torch.randn(4, 16), dim=-1)
+        weights = torch.softmax(torch.randn(33000, 4), dim=-1)
+        positive = torch.randn(1, 16)
+        negatives = torch.randn(4, 16)
+        basis = torch.linalg.qr(slots.T, mode="r").R
+        torch.testing.assert_close(
+            score_slot_query(weights, slots, basis, positive, negatives),
+            score_query(weights @ slots, positive, negatives),
+            rtol=1e-5, atol=1e-6,
+        )
+
+    def test_per_scene_inference_batches_gaussians(self):
+        from utils.semantic_features import infer_language_features
+
+        class FakeGaussians:
+            get_xyz = torch.arange(27, dtype=torch.float32).reshape(9, 3)
+            get_features_dc = torch.zeros(9, 1, 3)
+
+            def __init__(self, use_mlp):
+                self.mlp = object() if use_mlp else None
+                self.selections = []
+
+            def get_ins_feature(self, selection=None):
+                self.selections.append(selection)
+                features = self.get_xyz + 1
+                return features if selection is None else features[selection]
+
+        class FakeAttention:
+            rgb_embed = staticmethod(lambda rgb: rgb)
+            PEn = staticmethod(lambda xyz: xyz * 2)
+
+            def inference(self, features):
+                return {"vl": features}, None
+
+        opt = SimpleNamespace(use_rgb=True, use_geometry=True)
+        for use_mlp in (False, True):
+            gaussians = FakeGaussians(use_mlp)
+            actual = infer_language_features(gaussians, FakeAttention(), opt, chunk_size=4)
+            self.assertEqual(actual.shape, (9, 9))
+            torch.testing.assert_close(actual[:, 3:6], gaussians.get_xyz + 1)
+            torch.testing.assert_close(actual[:, 6:], gaussians.get_xyz * 2)
+            if use_mlp:
+                self.assertEqual([(item.start, item.stop) for item in gaussians.selections],
+                                 [(0, 4), (4, 8), (8, 9)])
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required by the viewer")
     def test_viewer_loads_feed_forward_checkpoint_and_queries(self):
         from vis.interactive_feature_viewer import app
@@ -166,6 +265,57 @@ class FeedForwardTests(unittest.TestCase):
                                      models["negative_embeddings"])
             self.assertEqual(scores.shape, (4,))
             self.assertTrue(torch.isfinite(scores).all())
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required by the viewer")
+    def test_viewer_loads_separate_features_with_selected_encoder(self):
+        from vis.interactive_feature_viewer import app
+
+        class FakeSigLIP:
+            def __init__(self, model_path, device):
+                self.device = device
+                self.model_path = model_path
+
+            def tokenize(self, texts):
+                return torch.ones(len(texts), 2, device=self.device)
+
+            def encode_text(self, tokens):
+                return torch.ones((len(tokens), 1152), device=self.device)
+
+        class FakeClip(torch.nn.Module):
+            def encode_text(self, tokens):
+                return torch.ones((len(tokens), 512), device=tokens.device)
+
+        with tempfile.TemporaryDirectory() as directory:
+            gaussian = Path(directory, "gaussians.pth")
+            feature_path = Path(directory, "lang_feat.pth")
+            torch.save((gaussian_params(), 1), gaussian)
+            args = SimpleNamespace(
+                mode="feed-forward", gaussian_checkpoint=str(gaussian),
+                language_feature_checkpoint=str(feature_path), encoder_checkpoint="",
+                opacity_threshold=0.05,
+            )
+            for encoder, dim in (("clip", 512), ("siglip", 1152)):
+                args.encoder = encoder
+                features = torch.rand(4, dim)
+                torch.save(features, feature_path)
+                with patch.object(app, "SigLIPNetwork", FakeSigLIP), \
+                        patch.object(app.open_clip, "create_model_and_transforms", return_value=(FakeClip(), None, None)), \
+                        patch.object(app.open_clip, "get_tokenizer",
+                                     return_value=lambda texts: torch.ones(len(texts), 2)):
+                    models = app.load_models(args, "cuda:0")
+                    torch.testing.assert_close(models["language_features"].cpu(), features)
+                    self.assertEqual(models["negative_embeddings"].shape, (4, dim))
+                    args.encoder = "clip" if encoder == "siglip" else "siglip"
+                    with self.assertRaisesRegex(ValueError, "does not match"):
+                        app.load_models(args, "cuda:0")
+
+            args.encoder = "clip"
+            torch.save(torch.ones(3, 512), feature_path)
+            with self.assertRaisesRegex(ValueError, "shape"):
+                app.load_models(args, "cuda:0")
+            torch.save(torch.full((4, 512), float("nan")), feature_path)
+            with self.assertRaisesRegex(ValueError, "non-finite"):
+                app.load_models(args, "cuda:0")
 
 
 if __name__ == "__main__":

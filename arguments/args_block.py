@@ -62,6 +62,7 @@ class ModelParams(ParamGroup):
         self.train_test_exp = False
         self.data_device = "cuda"
         self.eval = False
+        self.sky_mask = True
         
         self._language_features_name = "language_features"
         self._feature_level = 2
@@ -88,7 +89,7 @@ class OptimizationParams(ParamGroup):
         self.stage1_resolution = 4
         self.stage2_resolution = 1
         self.stage3_resolution = 1
-        self.num_blocks = 16
+        self.num_blocks = 1
         self.block_strategy = "opacity"  # or "divide"
         self.block_overlap = 0
         self.block_iterations = 30_000  # each block training
@@ -114,6 +115,7 @@ class OptimizationParams(ParamGroup):
         self.wavelet_noise_floor = 0.01
         self.lambda_normal = 0.02
         self.lambda_alpha = 0.5
+        self.lambda_scaling = 1.0
         
         self.depth_normal_from_iter = 2000  # each block training
         self.densification_interval = 100  # each block training
@@ -140,10 +142,6 @@ class OptimizationParams(ParamGroup):
         self.light_refine_lr_final_2 = 0.00005
         self.light_refine_lr_init_3 = 0.00005
         self.light_refine_lr_final_3 = 0.0000005
-
-        self.lambda_ins = 0.01
-        self.lambda_cons = 0.1
-        self.lambda_scaling = 10.0
 
         self.gt_depth = True
         self.lambda_gt_depth = 1.0
