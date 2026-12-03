@@ -1,0 +1,59 @@
+\subsection{Open-Vocabulary Query with QK Cache}
+\label{sec:text-query-performance}
+
+Let $A=\operatorname{softmax}(QK^\top/\sqrt{H})\in\mathbb{R}^{N\times M}$
+be the attention weights, $V\in\mathbb{R}^{M\times D}$ the row-normalized
+slot embeddings, and $E\in\mathbb{R}^{T\times D}$ the normalized text
+embeddings. The dense baseline caches $L=AV$ and queries it using
+normalized dot products. Instead, we cache $A$ and compute the similarity
+numerators as $A(VE^\top)$, avoiding the $N\times D$ language feature
+matrix. The cache is independent of the text and can be reused across
+queries as long as the scene features and attention model remain unchanged.
+
+To preserve cosine normalization, we factorize $V^\top=UR$ once, where $U$
+has orthonormal columns. Thus, for each row $a_i$ of $A$,
+$\lVert a_iV\rVert_2=\lVert a_iR^\top\rVert_2$. We process the cached weights
+in GPU batches; rows with an estimated norm below $10^{-5}$ fall back to
+explicit reconstruction to limit numerical error near zero.
+
+\begin{table}[t]
+  \centering
+  \small
+  \caption{Dense-feature queries versus QK-cached queries for 10 million
+  synthetic Gaussians on an RTX 4090. Cache construction is a one-time cost;
+  query timings exclude it and text encoding.}
+  \label{tab:text-query-performance}
+  \begin{tabular}{lrr}
+    \hline
+    Metric & Dense & QK cache \\
+    \hline
+    Query complexity & $O(NDT)$ & $O(NM^2+NMT+MDT)$ \\
+    Query matmuls (GFLOPs) & $51.20$ & $23.68$ \\
+    CPU cache (GiB) & $19.07$ & $1.19$ \\
+    Query GPU peak (MiB) & $240.9$ & $85.5$ \\
+    Query time (ms) & $2229$--$2401$ & $212$--$218$ \\
+    \hline
+    QK cache build (ms, once) & --- & $465$--$577$ \\
+    \hline
+  \end{tabular}
+\end{table}
+
+Table~\ref{tab:text-query-performance} uses $N=10^7$, instance dimension
+$16$, $D=512$, $M=32$, hidden dimension $H=64$, and $T=5$ (one query and
+four negative prompts). Query timings cover three warmed-up runs with
+float32 CPU caches, GPU batches of 32{,}768, and independently generated
+synthetic inputs. Dense features and attention weights are uniform; slots and
+text embeddings are random. Matrix-multiplication counts treat a multiply-add
+as two operations and exclude normalization, softmax, data transfers, and
+fallback reconstruction. The QK-cache complexity assumes $M\leq D$.
+
+The separately measured cache build includes query/key projections,
+attention, softmax, and GPU-to-CPU copying in batches of 8192; its input is
+an already available instance-feature tensor. MLP inference and QR
+factorization are excluded.
+The dense baseline also requires attention and $AV$ reconstruction during
+setup, but its setup time was not measured. GPU peaks cover the query
+scoring process only, excluding the text encoder, scene model, and renderer.
+Neither query timing includes encoding, selection, bounding-box computation,
+or rendering. Actual latency and numerical fallback frequency may vary with
+the scene and hardware.
